@@ -20,6 +20,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     slug        TEXT NOT NULL,
     status      TEXT NOT NULL DEFAULT 'created',
     session_id  TEXT,
+    prompt      TEXT,          -- 开课指令（崩溃恢复 resume 时复用）
+    workspace   TEXT,          -- 会话工作区路径（resume 续跑要在原 cwd 布线 skill）
+    checkpoint  TEXT,          -- 批次 checkpoint（JSON：批号/已完成章）
+    quality     TEXT,          -- 质检记录（JSON：各批各阶段结果）
     created_at  TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -46,6 +50,9 @@ CREATE TABLE IF NOT EXISTS questions (
 # 服务默认状态库路径（相对服务工作目录 service/；测试/演示显式注入 tmp 库）
 DEFAULT_DB_PATH = Path("gen.db")
 
+# tasks 表的可迁移列（与上方 _SCHEMA 中 tasks 定义保持同步：加列两处一起改）
+TASKS_MIGRATABLE_COLUMNS = ("prompt", "workspace", "checkpoint", "quality")
+
 
 class EventStore:
     """任务与事件的 SQLite 存储。"""
@@ -57,7 +64,15 @@ class EventStore:
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
+        self._migrate_tasks_columns()
         self._conn.commit()
+
+    def _migrate_tasks_columns(self) -> None:
+        """老库缺列则补（CREATE IF NOT EXISTS 不会给已有表加列）。"""
+        existing = {row["name"] for row in self._conn.execute("PRAGMA table_info(tasks)")}
+        for column in TASKS_MIGRATABLE_COLUMNS:
+            if column not in existing:
+                self._conn.execute(f"ALTER TABLE tasks ADD COLUMN {column} TEXT")
 
     # ---- 事件 ----
 
@@ -98,9 +113,17 @@ class EventStore:
             )
 
     def update_task(
-        self, task_id: str, *, status: str | None = None, session_id: str | None = None
+        self,
+        task_id: str,
+        *,
+        status: str | None = None,
+        session_id: str | None = None,
+        prompt: str | None = None,
+        workspace: str | None = None,
+        checkpoint: dict | None = None,
+        quality: dict | None = None,
     ) -> None:
-        """更新任务状态与会话 ID（session_id 是 defer/resume 续跑的凭据）。"""
+        """更新任务状态/会话 ID/checkpoint/质检记录（session_id 是 defer/resume 凭据）。"""
         sets = ["updated_at = datetime('now')"]
         params: list[Any] = []
         if status is not None:
@@ -109,6 +132,18 @@ class EventStore:
         if session_id is not None:
             sets.append("session_id = ?")
             params.append(session_id)
+        if workspace is not None:
+            sets.append("workspace = ?")
+            params.append(workspace)
+        if prompt is not None:
+            sets.append("prompt = ?")
+            params.append(prompt)
+        if checkpoint is not None:
+            sets.append("checkpoint = ?")
+            params.append(json.dumps(checkpoint, ensure_ascii=False))
+        if quality is not None:
+            sets.append("quality = ?")
+            params.append(json.dumps(quality, ensure_ascii=False))
         params.append(task_id)
         with self._conn:
             self._conn.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", params)
@@ -117,7 +152,26 @@ class EventStore:
         row = self._conn.execute(
             "SELECT * FROM tasks WHERE id = ?", (task_id,)
         ).fetchone()
-        return dict(row) if row else None
+        return self._task_row(row)
+
+    def list_tasks(self, *, statuses: tuple[str, ...]) -> list[dict[str, Any]]:
+        """按状态列任务（服务启动扫描未完成任务的查询口）。"""
+        placeholders = ", ".join("?" for _ in statuses)
+        rows = self._conn.execute(
+            f"SELECT * FROM tasks WHERE status IN ({placeholders}) ORDER BY id",
+            statuses,
+        ).fetchall()
+        return [t for t in (self._task_row(r) for r in rows) if t]
+
+    @staticmethod
+    def _task_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        task = dict(row)
+        for key in ("checkpoint", "quality"):
+            if task.get(key) is not None:
+                task[key] = json.loads(task[key])
+        return task
 
     # ---- 中途提问（can_use_tool 挂起 → 答题注入恢复） ----
 

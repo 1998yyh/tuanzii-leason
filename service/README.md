@@ -57,6 +57,21 @@ cd service && node --test vendor/validate-course.test.mjs
 > 事件 payload 约定：`ch`（章号）与 `phase`（六阶段之一）是过程页泳道的消费字段，
 > 生成侧（20/21 号票）写入事件时带上。
 
+## 已知限制（兼容端点场景）
+
+- **挂起中崩溃的 resume**：崩溃发生在 AskUserQuestion 挂起中途时，会话历史里有
+  未闭合的 tool_use，DeepSeek 官方 Anthropic 兼容层对这种历史重放返回 403
+  （Anthropic 正路 CLI 会自行补齐，不受此限）。服务侧的持久化/扫描/调度/状态机
+  在两种后端下均已实证（见 18 号票演练记录）。
+
+## 边界说明
+
+- **deferred 任务的 resume 入口**在批次验收流（21 号票）——批次挂起等站长审核，
+  审完由验收动作触发 resume；本票（18）只落了 defer 状态机与 running 任务崩溃
+  恢复，`tasks_needing_attention` 类站长待办查询随验收页一起上。
+- **任务级状态变化**（created→running→deferred→…）经回放 JSON 的 `task` 字段与
+  SSE `end` 帧可见；批次粒度的状态进事件流由 20/21 号票随 checkpoint 写入。
+
 ## 样例事件源（过程页体验）
 
 ```bash

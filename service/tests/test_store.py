@@ -68,6 +68,35 @@ def test_task_lifecycle(store: EventStore):
     assert task["session_id"] == "sess-abc"
 
 
+def test_task_persistence_fields(store: EventStore):
+    """长任务生命线字段：批次 checkpoint / 质检记录 / 开课 prompt 可更新可读回。"""
+    store.create_task("t1", slug="demo-course")
+    store.update_task(
+        "t1",
+        status="running",
+        session_id="sess-1",
+        checkpoint={"batch": 2, "chapters_done": ["01", "02", "03", "04"]},
+        quality={"phase-2": {"score": 91, "ch": "04"}},
+    )
+    task = store.get_task("t1")
+    assert task["session_id"] == "sess-1"
+    assert task["checkpoint"]["chapters_done"] == ["01", "02", "03", "04"]
+    assert task["quality"]["phase-2"]["score"] == 91
+
+
+def test_list_tasks_by_status(store: EventStore):
+    """按状态列任务（启动扫描未完成任务的查询口）。"""
+    store.create_task("running-1", slug="a")
+    store.create_task("done-1", slug="b")
+    store.create_task("deferred-1", slug="c")
+    store.update_task("running-1", status="running")
+    store.update_task("done-1", status="completed")
+    store.update_task("deferred-1", status="deferred")
+    unfinished = store.list_tasks(statuses=("running", "deferred"))
+    assert {t["id"] for t in unfinished} == {"running-1", "deferred-1"}
+    assert store.list_tasks(statuses=("completed",))[0]["id"] == "done-1"
+
+
 def test_question_lifecycle(store: EventStore):
     """提问状态机：创建 open → 读回结构 → 答题落库转 answered；重复答题被拒。"""
     payload = [

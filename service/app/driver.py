@@ -152,11 +152,13 @@ class SessionDriver:
         max_budget_usd: float | None = None,
         resume_session_id: str | None = None,
         can_use_tool: object | None = None,
+        hooks: dict | None = None,
     ) -> ClaudeAgentOptions:
         """组装会话 options；凭证缺失直接 DriverError。
 
-        can_use_tool 由 run_session 注入（AskUserQuestion 挂起回调）；单独组装
-        options（测试）时不带。
+        can_use_tool 由 run_session 注入（AskUserQuestion 挂起回调）；hooks 供
+        PreToolUse 的 defer 决策（批次验收挂起，18/21 号票）注入；单独组装
+        options（测试）时都不带。
         """
         api_key = self._require_api_key()
         env = {"ANTHROPIC_API_KEY": api_key}
@@ -166,8 +168,10 @@ class SessionDriver:
         # 本会话显式指定的路由/模型最后落笔，覆盖上面的顶空值
         if self._base_url:
             env["ANTHROPIC_BASE_URL"] = self._base_url
-        # CLI 配置目录隔离：宿主 ~/.claude 下的配置（含 env 段中转配置）不进会话
-        env["CLAUDE_CONFIG_DIR"] = str(Path(cwd) / ".claude-config")
+        # CLI 配置目录隔离：宿主 ~/.claude 下的配置（含 env 段中转配置）不进会话。
+        # 必须 resolve 成绝对路径——CLI 子进程会先 chdir 到 cwd，相对路径会被
+        # 二次解析导致配置目录（含会话 JSONL）落错位置，resume 就找不回会话。
+        env["CLAUDE_CONFIG_DIR"] = str((Path(cwd) / ".claude-config").resolve())
         return ClaudeAgentOptions(
             cwd=str(cwd),
             # skill：project 源发现 cwd/.claude/skills/，按名精确启用（通配符会在
@@ -185,6 +189,7 @@ class SessionDriver:
             model=self._model,
             env=env,
             can_use_tool=can_use_tool,  # type: ignore[arg-type]
+            hooks=hooks,  # type: ignore[arg-type]
         )
 
     # ---- 中途提问：挂起与注入 ----
@@ -235,11 +240,13 @@ class SessionDriver:
         max_turns: int | None = None,
         max_budget_usd: float | None = None,
         resume_session_id: str | None = None,
+        hooks: dict | None = None,
     ) -> SessionSummary:
         """跑一次完整会话：发 prompt → 消息流分类落库 → ResultMessage 收尾。
 
         失败语义：凭证缺失 / skill 未加载 / 超时 → DriverError（任务层记失败，
-        服务进程不崩）。
+        服务进程不崩）。ResultMessage 带 deferred_tool_use 时任务落 deferred
+        （进程可退，凭 session_id resume 续跑）。
         """
         options = self.build_options(
             cwd=cwd,
@@ -247,6 +254,7 @@ class SessionDriver:
             max_budget_usd=max_budget_usd,
             resume_session_id=resume_session_id,
             can_use_tool=self._make_permission_handler(task_id),
+            hooks=hooks,
         )
         num_events = 0
         try:
@@ -265,10 +273,16 @@ class SessionDriver:
                                 num_events += len(events)
                         elif isinstance(message, SystemMessage):
                             self._assert_skill_loaded(message)
+                            self._capture_session_id(task_id, message)
                         elif isinstance(message, ResultMessage):
+                            # deferred_tool_use 非空 = PreToolUse hook 决策 defer：
+                            # 会话停在这里，进程可退，凭 session_id resume 续跑
+                            status = (
+                                "deferred" if message.deferred_tool_use else "session_done"
+                            )
                             self._store.update_task(
                                 task_id,
-                                status="session_done",
+                                status=status,
                                 session_id=message.session_id,
                             )
                             return SessionSummary(
@@ -286,6 +300,15 @@ class SessionDriver:
         except Exception as e:  # SDK 子进程异常等：收敛为 DriverError，不崩进程
             raise DriverError(f"SDK 会话异常：{e}") from e
         raise DriverError("会话流结束但没有 ResultMessage（SDK 异常终止）")
+
+    def _capture_session_id(self, task_id: str, message: SystemMessage) -> None:
+        """init 帧提前把 session_id 落库——崩溃恢复（resume 续跑）的凭据，
+        不能等到 ResultMessage（会话可能中途被 kill，到不了收尾帧）。"""
+        if message.subtype != "init":
+            return
+        session_id = (message.data or {}).get("session_id")
+        if session_id:
+            self._store.update_task(task_id, session_id=session_id)
 
     def _assert_skill_loaded(self, message: SystemMessage) -> None:
         """会话 init 的 SystemMessage 断言 skill 真的加载了（03 票敲定的守门）。"""

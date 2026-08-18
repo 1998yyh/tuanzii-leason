@@ -17,6 +17,7 @@ from app.config import get_jwt_secret
 from app.driver import DriverError, SessionDriver, build_answer_map  # noqa: F401（build_answer_map 供测试消费）
 from app.questions import QuestionBroker
 from app.store import DEFAULT_DB_PATH, EventStore
+from app.supervisor import scan_and_dispatch
 
 # 诱导 AskUserQuestion 的测试 prompt（17 号票端到端演示，demo 路由与 demo 脚本共用）
 ASK_PROMPT = (
@@ -29,8 +30,9 @@ ASK_PROMPT = (
 PAGES_DIR = Path(__file__).resolve().parent / "pages"
 
 # 任务终态：SSE 推完全部事件后关流（20/21 号票扩展更多状态时同步维护）。
+# deferred 也是「本阶段结束」——挂起等站长审核可能几小时，SSE 应关流（页面回放态）。
 # 前端不自带词表——回放 JSON 的 terminal 字段与 SSE end 帧都以这里为唯一真相源。
-TERMINAL_STATUSES = {"session_done", "completed", "failed"}
+TERMINAL_STATUSES = {"session_done", "completed", "failed", "deferred"}
 # SSE 轮询间隔（秒）：单进程自用，0.5s 的推流延迟足够「实时」
 SSE_POLL_SECONDS = 0.5
 
@@ -147,7 +149,12 @@ def create_app(store: EventStore | None = None) -> FastAPI:
         )
         workspace = driver.prepare_workspace(Path("demo-workspace"))
         store.create_task(task_id, slug="demo-ask")
-        store.update_task(task_id, status="running")
+        store.update_task(
+            task_id,
+            status="running",
+            prompt=ASK_PROMPT,
+            workspace=str(workspace.resolve()),
+        )
 
         async def run() -> None:
             try:
@@ -165,6 +172,14 @@ def create_app(store: EventStore | None = None) -> FastAPI:
         # 持引用防 GC 回收后台任务
         request.app.state.demo_task = asyncio.create_task(run())
         return {"task_id": task_id}
+
+    @app.on_event("startup")
+    async def resume_unfinished() -> None:
+        """启动扫描：崩溃/重启遗留的 running 任务凭 session_id 自动 resume 续命。"""
+        driver = SessionDriver(store=store, broker=app.state.broker)
+        resumed = await scan_and_dispatch(store, driver)
+        if resumed:
+            print(f"♻️ 已自动恢复 {len(resumed)} 个未完成任务：{', '.join(resumed)}")
 
     @protected.get("/api/tasks/{task_id}/events/stream")
     async def task_events_stream(task_id: str) -> StreamingResponse:
