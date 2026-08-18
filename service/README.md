@@ -31,6 +31,12 @@ export JWT_SECRET="<与 tuanzi-server-base 一致的密钥>"
 cd service && .venv/bin/python -m pytest tests/ -q
 ```
 
+vendor 脚本回归（上游契约冒烟，见 `vendor/VENDOR.md`）：
+
+```bash
+cd service && node --test vendor/validate-course.test.mjs
+```
+
 ## 端点
 
 | 端点 | 鉴权 | 说明 |
