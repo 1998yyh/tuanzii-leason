@@ -55,6 +55,10 @@ cd service && node --test vendor/validate-course.test.mjs
 | `GET /api/tasks/{id}/draft` | Bearer access token | 回显草案（收敛完成前为空） |
 | `PUT /api/tasks/{id}/draft` | Bearer access token | 在线编辑草案（收敛中/锁定后 409） |
 | `POST /api/tasks/{id}/lock` | Bearer access token | 锁定任务定义（gate_mode 落库，返回过程页地址） |
+| `GET /review/{id}` | 壳公开 | 批次验收页（21 号票） |
+| `GET /api/tasks/{id}/batches` | Bearer access token | 批次报告：各批质检/章节/NOTES 尾部 |
+| `POST /api/tasks/{id}/batches/approve` | Bearer access token | 放行当前批：deferred → 续跑（全批完成落 generated） |
+| `POST /api/tasks/{id}/batches/reject` | Bearer access token | 打回当前批：评语写 NOTES.md + checkpoint 回退 + 重做 |
 
 > 新端点一律注册到 `app/main.py` 的 `protected` 路由器（默认带 JWT 依赖）；
 > 开公开端点必须站长明确同意，不要直接挂到 app 上。

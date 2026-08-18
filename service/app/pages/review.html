@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>团子课堂 · 批次验收</title>
+<!-- 批次验收页（21 号票）：批次报告（质检/章节/NOTES 衔接约束）+ 放行/打回。壳公开、数据全走 JWT API。 -->
+<style>
+:root{color-scheme:dark;--ink:#f7f7f8;--muted:#a3a7b0;--muted-strong:#c9cbd1;--page:#000;--surface-raised:#101014;--surface-soft:#15151b;--line:rgba(255,255,255,.11);--line-strong:rgba(126,166,255,.34);--accent:#8fb1ff;--accent-deep:#1e3a8a;--page-glow:rgba(30,58,138,.18);--ok:#7ee0a8;--warn:#f2c66b;--bad:#f28b8b;--radius:16px;--radius-lg:22px;--pill:999px;}
+*{box-sizing:border-box;}
+body{margin:0;color:var(--ink);background:radial-gradient(circle at 12% 2%,var(--page-glow),transparent 30rem),var(--page);font-family:Futura,"Avenir Next",Inter,ui-sans-serif,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;line-height:1.7;padding:20px 0 60px;-webkit-font-smoothing:antialiased;}
+.shell{max-width:900px;margin:0 auto;padding:20px 28px;}
+.topbar{display:flex;align-items:center;gap:14px;padding:12px 20px;margin-bottom:18px;background:var(--surface-raised);border:1px solid var(--line);border-radius:var(--pill);}
+.brand{display:flex;align-items:center;gap:10px;font-weight:600;}
+.brand .dot{width:26px;height:26px;border-radius:8px;display:grid;place-items:center;background:linear-gradient(135deg,var(--accent-deep),var(--accent));color:#000;font-size:13px;font-weight:700;}
+#tokenbox{margin-left:auto;display:flex;gap:8px;}
+#tokenbox input{background:var(--surface-soft);border:1px solid var(--line);color:var(--ink);border-radius:10px;padding:8px 12px;font-family:inherit;font-size:13px;width:230px;}
+#tokenbox button{background:var(--accent);border:none;color:#000;font-weight:600;border-radius:10px;padding:8px 14px;font-size:13px;}
+.card{background:var(--surface-raised);border:1px solid var(--line);border-radius:var(--radius-lg);padding:24px 26px;margin-bottom:16px;}
+.card h2{margin:0 0 4px;font-size:18px;}
+.card .sub{color:var(--muted);font-size:13px;margin-bottom:16px;}
+.badge{display:inline-block;font-size:11px;padding:2px 10px;border-radius:var(--pill);border:1px solid var(--line);color:var(--muted-strong);}
+.badge.ok{color:var(--ok);border-color:rgba(126,224,168,.4);}
+.badge.warn{color:var(--warn);border-color:rgba(242,198,107,.4);}
+.badge.bad{color:var(--bad);border-color:rgba(242,139,139,.4);}
+.batch{border:1px solid var(--line);border-radius:14px;padding:16px 18px;margin-bottom:12px;background:var(--surface-soft);}
+.batch h3{margin:0 0 8px;font-size:15px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;}
+.batch .chs{font-size:13px;color:var(--muted-strong);margin-bottom:6px;}
+.batch .qc{font-size:12.5px;margin-bottom:4px;}
+textarea{width:100%;background:var(--surface-soft);border:1px solid var(--line);color:var(--ink);border-radius:12px;padding:10px 12px;font-family:inherit;font-size:13.5px;min-height:60px;resize:vertical;}
+.btn{background:var(--accent);border:none;color:#000;font-weight:600;border-radius:12px;padding:10px 18px;font-size:13.5px;cursor:pointer;}
+.btn.warnb{background:var(--warn);}
+.btn.ghost{background:transparent;border:1px solid var(--line);color:var(--ink);}
+.btnrow{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px;}
+.mini{font-size:12px;color:var(--muted);}
+.notes{border:1px dashed var(--line);border-radius:12px;padding:12px 14px;font-size:12.5px;color:var(--muted-strong);white-space:pre-wrap;max-height:200px;overflow:auto;}
+#empty{padding:40px;text-align:center;color:var(--muted);}
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="topbar">
+    <div class="brand"><span class="dot">团</span>批次验收 <small id="task-echo" style="color:var(--muted);font-weight:400"></small></div>
+    <span class="badge" id="state-badge">未登录</span>
+    <div id="tokenbox"><input id="token-input" type="password" placeholder="粘贴 access token"><button onclick="boot()">进入</button></div>
+  </div>
+  <div id="content"><div id="empty">登录后查看批次报告。</div></div>
+</div>
+<script>
+const taskId = location.pathname.split("/").filter(Boolean).pop() || "";
+let token = localStorage.getItem("tuanzii_token") || "";
+document.getElementById("task-echo").textContent = "· 任务 " + taskId;
+function authHeaders(){ return token ? {"Authorization": "Bearer " + token} : {}; }
+function esc(s){ return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+
+async function boot(){
+  token = document.getElementById("token-input").value.trim() || token;
+  if(token) localStorage.setItem("tuanzii_token", token);
+  if(!token){ return; }
+  try{
+    const resp = await fetch(`/api/tasks/${taskId}/batches`, {headers: authHeaders()});
+    if(resp.status === 401){ document.getElementById("state-badge").textContent = "token 无效"; return; }
+    const body = await resp.json();
+    render(body);
+  }catch(e){ document.getElementById("empty").textContent = "加载失败：" + e; }
+}
+
+function render(body){
+  const badge = document.getElementById("state-badge");
+  badge.textContent = body.status + (body.gate_mode ? " · " + body.gate_mode : "");
+  badge.className = "badge " + (body.status === "deferred" ? "warn" : "ok");
+  const pendingReview = body.status === "deferred";
+  let html = "";
+  for(const b of body.batches){
+    const qc = b.quality || {};
+    const verdictBadge = qc.verdict
+      ? `<span class="badge ${qc.verdict === "pass" ? "ok" : "bad"}">${esc(qc.verdict)}</span>` : "";
+    html += `<div class="batch">
+      <h3>第 ${b.batch + 1} 批 ${verdictBadge}
+        <span class="badge ${b.state === "done" ? "ok" : ""}">${b.state === "done" ? "已完成" : "待生产"}</span></h3>
+      <div class="chs">${b.chapters.map(c => `第 ${esc(c.num)} 章 · ${esc(c.title)}`).join("　｜　")}</div>
+      ${qc.verdict ? `<div class="qc">phase-1：${esc(qc.verdict)} · contentHash <span class="mini">${esc((qc.content_hash || "").slice(0, 12))}</span></div>` : `<div class="qc mini">尚无质检结果</div>`}
+    </div>`;
+  }
+  html += `<div class="card"><h3 style="font-size:15px;">NOTES 尾部（未决衔接约束 / 验收评语）</h3>
+    <div class="notes">${esc(body.notes_tail || "（空）")}</div></div>`;
+  if(pendingReview){
+    html += `<div class="card"><h2>站长拍板</h2>
+      <div class="sub">放行 = 从 checkpoint 续跑下批（全批完成则收尾 generated）；打回 = 评语写入 NOTES.md、该批带反馈重做。</div>
+      <textarea id="reject-comment" placeholder="打回评语（必填，写入 NOTES 供重做读取）：例——第 3 章示例缺 Windows 说明，补一段。"></textarea>
+      <div class="btnrow">
+        <button class="btn" onclick="act('approve')">✔ 通过，开下一批</button>
+        <button class="btn warnb" onclick="act('reject')">↩ 带评语打回</button>
+        <a class="btn ghost" href="/process/${esc(taskId)}" style="text-decoration:none">看过程页 →</a>
+        <span class="mini" id="hint"></span>
+      </div></div>`;
+  } else {
+    html += `<div class="card"><div class="mini">当前状态 ${esc(body.status)}——无待验收批（生成中/已收尾/转人工）。<a href="/process/${esc(taskId)}">去过程页 →</a></div></div>`;
+  }
+  document.getElementById("content").innerHTML = html;
+}
+
+async function act(kind){
+  const hint = document.getElementById("hint");
+  let body = {};
+  if(kind === "reject"){
+    body.comment = document.getElementById("reject-comment").value.trim();
+    if(!body.comment){ hint.textContent = "打回必须写评语。"; return; }
+  }
+  try{
+    const resp = await fetch(`/api/tasks/${taskId}/batches/${kind}`, {
+      method: "POST",
+      headers: {...authHeaders(), "content-type": "application/json"},
+      body: JSON.stringify(body),
+    });
+    if(resp.status === 200){
+      hint.textContent = kind === "approve" ? "已放行，续跑中…" : "已打回，重做中…";
+      setTimeout(boot, 1500);
+    }else{
+      const err = await resp.json().catch(() => ({}));
+      hint.textContent = "失败：" + (err.detail || resp.status);
+    }
+  }catch(e){ hint.textContent = "网络错误：" + e; }
+}
+</script>
+</body>
+</html>

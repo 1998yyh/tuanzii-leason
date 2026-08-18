@@ -16,6 +16,7 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from app.auth import TokenRejected, verify_access_token
 from app.config import get_jwt_secret
 from app.driver import DriverError, SessionDriver, build_answer_map  # noqa: F401（build_answer_map 供测试消费）
+from app.events import EventKind
 from app.questions import QuestionBroker
 from app.store import DEFAULT_DB_PATH, EventStore
 from app.supervisor import hold_background, scan_and_dispatch
@@ -114,6 +115,11 @@ def create_app(store: EventStore | None = None) -> FastAPI:
     def course_form_page() -> HTMLResponse:
         """开课表单页壳（公开）；提交/草案/锁定全走 JWT 保护的 API。"""
         return HTMLResponse((PAGES_DIR / "course-form.html").read_text(encoding="utf-8"))
+
+    @app.get("/review/{task_id}", response_class=HTMLResponse)
+    def review_page(task_id: str) -> HTMLResponse:
+        """批次验收页壳（公开）；批次报告与放行/打回全走 JWT 保护的 API。"""
+        return HTMLResponse((PAGES_DIR / "review.html").read_text(encoding="utf-8"))
 
     # 受保护路由器：新端点一律注册到这里（默认带 JWT 依赖）；
     # 要开公开端点必须站长明确同意（见 service/README.md），不要直接挂到 app 上。
@@ -356,6 +362,117 @@ def create_app(store: EventStore | None = None) -> FastAPI:
             "gate_mode": gate_mode,
             "process_url": f"/process/{task_id}",
         }
+
+    # ---- 逐批验收（21 号票） ----
+
+    def _chapters_of(task: dict) -> list[dict]:
+        """从 course.json 读章列表（批次报告与打回回退都靠它）。"""
+        ws = task.get("workspace")
+        if not ws:
+            return []
+        cj = Path(ws) / "course.json"
+        if not cj.is_file():
+            return []
+        try:
+            lessons = json.loads(cj.read_text(encoding="utf-8")).get("lessons", [])
+            return [{"num": f"{int(l['number']):02d}", "title": str(l["title"])} for l in lessons]
+        except (ValueError, KeyError, TypeError):
+            return []
+
+    @protected.get("/api/tasks/{task_id}/batches")
+    def task_batches(task_id: str) -> dict:
+        """批次报告：各批质检结果 + 章节标题预览 + NOTES 尾部（衔接约束）。"""
+        task = store.get_task(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        chapters = _chapters_of(task)
+        from app.batch_loop import BATCH_SIZE
+
+        batches = [
+            chapters[i : i + BATCH_SIZE] for i in range(0, len(chapters), BATCH_SIZE)
+        ]
+        # 各批质检（quality 事件里 batch 维度聚最新一条）
+        qc_by_batch: dict[int, dict] = {}
+        for e in store.query_events(task_id, kind=EventKind.QUALITY):
+            p = e.payload
+            if "batch" in p:
+                qc_by_batch[p["batch"]] = p
+        reports = []
+        for bi, batch in enumerate(batches):
+            qc = qc_by_batch.get(bi)
+            reports.append(
+                {
+                    "batch": bi,
+                    "chapters": batch,
+                    "quality": qc,
+                    "state": (
+                        "done" if (task.get("checkpoint") or {}).get("batch", 0) > bi
+                        else "pending"
+                    ),
+                }
+            )
+        notes_tail = ""
+        ws = task.get("workspace")
+        notes = Path(ws, "workspace", "NOTES.md") if ws else None
+        if notes and notes.is_file():
+            notes_tail = notes.read_text(encoding="utf-8")[-600:]
+        return {
+            "status": task["status"],
+            "gate_mode": task.get("gate_mode"),
+            "checkpoint": task.get("checkpoint"),
+            "batches": reports,
+            "notes_tail": notes_tail,
+        }
+
+    @protected.post("/api/tasks/{task_id}/batches/approve")
+    async def approve_batch(task_id: str, request: Request) -> dict:
+        """放行当前批：deferred → 后台续跑（全批完成时循环自己落 generated）。"""
+        task = store.get_task(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        if task["status"] != "deferred":
+            raise HTTPException(status_code=409, detail=f"当前状态 {task['status']} 无待验收批")
+        from app.batch_loop import resume_generation
+
+        driver = _make_draft_driver(request)
+
+        async def run() -> None:
+            try:
+                await resume_generation(task_id, store=store, driver=driver)
+            except Exception as e:
+                print(f"❌ 任务 {task_id} 放行后续跑失败：{e}")
+                store.update_task(task_id, status="failed")
+
+        hold_background(asyncio.create_task(run()))
+        return {"status": "resumed"}
+
+    @protected.post("/api/tasks/{task_id}/batches/reject")
+    async def reject_batch_api(task_id: str, body: dict, request: Request) -> dict:
+        """打回当前批：评语进 NOTES.md + checkpoint 回退一批 + 后台重做该批。"""
+        task = store.get_task(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        if task["status"] != "deferred":
+            raise HTTPException(status_code=409, detail=f"当前状态 {task['status']} 无待验收批")
+        comment = str(body.get("comment") or "").strip()
+        if not comment:
+            raise HTTPException(status_code=422, detail="打回必须附评语（会写进 NOTES 供重做读取）")
+        from app.batch_loop import reject_batch, resume_generation
+
+        rolled = reject_batch(task_id, store=store, comment=comment)
+        if rolled is None:
+            raise HTTPException(status_code=409, detail="没有可打回的批次")
+        driver = _make_draft_driver(request)
+
+        async def run() -> None:
+            try:
+                await resume_generation(task_id, store=store, driver=driver)
+            except Exception as e:
+                print(f"❌ 任务 {task_id} 打回重做失败：{e}")
+                store.update_task(task_id, status="failed")
+
+        hold_background(asyncio.create_task(run()))
+        return {"status": "redoing", "checkpoint": rolled}
 
     @app.on_event("startup")
     async def resume_unfinished() -> None:

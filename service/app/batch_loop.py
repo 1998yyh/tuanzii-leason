@@ -71,8 +71,14 @@ async def run_generation_loop(
     chapters: list[dict],
     batch_size: int = BATCH_SIZE,
     writer: Writer | None = None,
+    review_after_batch: bool = False,
 ) -> None:
-    """批次串行主循环。writer 可注入（测试）；生产默认真 SDK 会话。"""
+    """批次串行主循环。writer 可注入（测试）；生产默认真 SDK 会话。
+
+    review_after_batch（逐批验收模式，21 号票）：每批 PASS 落 checkpoint 后
+    任务转 deferred 挂起等站长验收（进程可退）；放行经 resume_generation
+    从 checkpoint 续跑下批，打回经回退 checkpoint 重做该批（评语在 NOTES.md）。
+    """
     task = store.get_task(task_id)
     checkpoint: dict[str, Any] = (task.get("checkpoint") if task else None) or {
         "batch": 0,
@@ -125,6 +131,10 @@ async def run_generation_loop(
             + [c["num"] for c in batch],
         }
         store.update_task(task_id, checkpoint=checkpoint)
+        if review_after_batch:
+            # 逐批验收：批次过关即挂起（全批完成也等验收放行才 generated）
+            store.update_task(task_id, status="deferred")
+            return
 
     store.update_task(task_id, status="generated")
 
@@ -163,7 +173,50 @@ async def resume_generation(
         print(f"❌ 任务 {task_id} 续跑失败：course.json 无 lessons")
         store.update_task(task_id, status="failed")
         return False
+    # 逐批验收模式（21 号票）：每批过关挂起等站长，模式跟着任务走
+    review = bool(task.get("gate_mode") == "batch")
     await run_generation_loop(
-        task_id, store=store, driver=driver, course_root=course_root, chapters=chapters
+        task_id,
+        store=store,
+        driver=driver,
+        course_root=course_root,
+        chapters=chapters,
+        review_after_batch=review,
     )
     return True
+
+
+def reject_batch(task_id: str, *, store: EventStore, comment: str) -> dict | None:
+    """打回当前待验收批（21 号票）：评语追加 NOTES.md + checkpoint 回退一批。
+
+    返回回退后的 checkpoint；无待验收批（checkpoint 空）返回 None。
+    评语写 NOTES.md 是「下批读得到」的通道：writer prompt 指示衔接 NOTES。
+    """
+    task = store.get_task(task_id)
+    if not task or not task.get("workspace"):
+        return None
+    ckpt = task.get("checkpoint") or {}
+    batch_n = ckpt.get("batch", 0)
+    if batch_n <= 0:
+        return None
+    course_root = Path(task["workspace"])
+    try:
+        lessons = json.loads(
+            (course_root / "course.json").read_text(encoding="utf-8")
+        ).get("lessons", [])
+        all_nums = [f"{int(l['number']):02d}" for l in lessons]
+    except (OSError, ValueError, KeyError, TypeError):
+        all_nums = list(ckpt.get("chapters_done", []))
+    # 回退一批：已完成章截到上一批末尾（按全局章序）
+    done_nums = all_nums[: (batch_n - 1) * BATCH_SIZE]
+    rolled_back = {
+        "batch": batch_n - 1,
+        "chapters_done": done_nums,
+    }
+    store.update_task(task_id, checkpoint=rolled_back)
+    notes = course_root / "workspace" / "NOTES.md"
+    notes.parent.mkdir(parents=True, exist_ok=True)
+    stamp = f"\n\n## 站长验收打回（第 {batch_n} 批）\n\n{comment.strip()}\n"
+    with notes.open("a", encoding="utf-8") as f:
+        f.write(stamp)
+    return rolled_back
