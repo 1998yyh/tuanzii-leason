@@ -120,7 +120,7 @@ def test_answer_missing_question_404(client: TestClient, store: EventStore):
 
 DRAFT_FORM = {
     "topic": "从零玩转 SQLite",
-    "gate_mode": "auto",
+    "gate_mode": "batch",  # 测试锁定不点火生成循环（auto 会后台跑真 SDK）
     "audience": "有编程基础的初中级开发者",
     "goals": "能独立设计并调优 SQLite 应用",
     "duration": "16 章",
@@ -151,23 +151,22 @@ def test_draft_task_flow(
     # 手动把任务推到收敛完成（离线测试不等真 SDK）
     store.update_task(task_id, status="session_done")
     ws = store.get_task(task_id)["workspace"]
-    Path(ws, "MISSION.md").write_text("# 任务（在线编辑后）", encoding="utf-8")
 
-    # 在线编辑保存：整份写回工作区文件
+    # 在线编辑保存：整份写回工作区 workspace/ 子目录
     resp = client.put(
         f"/api/tasks/{task_id}/draft",
         headers=AUTH,
         json={"mission_md": "# 任务（编辑版）", "spec_md": "# 规格（编辑版）"},
     )
     assert resp.status_code == 200
-    assert Path(ws, "MISSION.md").read_text(encoding="utf-8") == "# 任务（编辑版）"
+    assert Path(ws, "workspace", "MISSION.md").read_text(encoding="utf-8") == "# 任务（编辑版）"
 
-    # 锁定：状态 + 闸门模式落库
+    # 锁定：状态 + 闸门模式落库（batch 不点火循环）
     resp = client.post(f"/api/tasks/{task_id}/lock", headers=AUTH)
     assert resp.status_code == 200
     task = store.get_task(task_id)
     assert task["status"] == "locked"
-    assert task["gate_mode"] == "auto"
+    assert task["gate_mode"] == "batch"
 
 
 def test_lock_rejects_non_ready_draft(

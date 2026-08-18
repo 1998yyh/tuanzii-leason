@@ -100,11 +100,15 @@ def test_build_options_shields_host_env_pollution(
 
 
 def test_prepare_workspace_links_vendored_skill(tmp_path: Path, driver: SessionDriver):
-    """工作区布线：vendored skill symlink 进 cwd/.claude/skills/ + 隔离配置目录，幂等可重跑。"""
+    """工作区布线：skill symlink + 隔离配置目录 + 资产三件套预置，幂等可重跑。"""
     ws = driver.prepare_workspace(tmp_path / "ws")
     skill_md = ws / ".claude" / "skills" / SKILL_NAME / "SKILL.md"
     assert skill_md.is_file(), "skill 必须经 symlink 可读到（SDK project 源发现前提）"
     assert (ws / ".claude-config").is_dir(), "CLI 配置隔离目录必须就位"
+    # 资产三件套：渲染产物固定引用，缺了 validate 必挂 LINK_TARGET_MISSING
+    assert (ws / "assets" / "course.css").is_file()
+    assert (ws / "assets" / "mermaid.min.js").is_file()
+    assert (ws / "assets" / "course.js").is_file()
     # 幂等：重复布线不炸
     ws2 = driver.prepare_workspace(tmp_path / "ws")
     assert (ws2 / ".claude" / "skills" / SKILL_NAME / "SKILL.md").is_file()

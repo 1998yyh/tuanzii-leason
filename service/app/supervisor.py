@@ -41,8 +41,23 @@ async def scan_and_dispatch(
     返回被自动 resume 的任务 id 列表（启动日志/演练断言用）。"""
     resumed: list[str] = []
     run = resume_runner or _make_real_runner(driver)
-    for task in store.list_tasks(statuses=("running",)):
+    for task in store.list_tasks(statuses=("running", "generating")):
         task_id: str = task["id"]
+        if task["status"] == "generating":
+            # 生成循环中断（服务崩溃/重启）：循环引擎从 checkpoint 重入续跑
+            resumed.append(task_id)
+
+            async def _regen(tid: str = task_id) -> None:
+                from app.batch_loop import resume_generation
+
+                try:
+                    await resume_generation(tid, store=store, driver=driver)
+                except Exception as e:
+                    print(f"❌ 任务 {tid} 生成循环续跑失败：{e}")
+                    store.update_task(tid, status="failed")
+
+            hold_background(asyncio.create_task(_regen()))
+            continue
         session_id = task.get("session_id")
         workspace = task.get("workspace")
         if not session_id or not workspace:

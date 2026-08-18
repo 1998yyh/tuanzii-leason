@@ -16,6 +16,16 @@
 > `cwd/.claude/skills/`，SDK 走 `setting_sources=["project"]` + `skills=["teach-yourself-skill"]`
 > 发现并启用（官方 skills 文档路径，03 票实测背书）。
 
+## 课程资产模板（`assets-template/`）
+
+| 文件 | 来源 | sha256（前 16 位） |
+|---|---|---|
+| `course.css` / `course.js` / `mermaid.min.js` | `courses/rag/assets/`（15+ 课验证过的共用资产） | `b4c4d7eb…` / `ced3f816…` / `74d7c46d…` |
+
+渲染产物（render.mjs）固定引用 `assets/` 三件套，生成工作区从零开始必须预置——
+20 号票实弹十连拒的教训（LINK_TARGET_MISSING ×10，agent 重写内容治不了环境缺资产）。
+`prepare_workspace` 拷贝进每个课程工作区；同步上游时重算 sha256 并快照核对一次。
+
 ## vendor delta（本地补丁，同步上游时须重新套用）
 
 `render.mjs` 的 `pageTemplate` 尾部补了一行 `<script src="../assets/course.js" defer></script>`

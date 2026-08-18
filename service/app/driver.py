@@ -36,6 +36,9 @@ from app.store import EventStore
 
 SKILL_NAME = "teach-yourself-skill"
 ASK_TOOL_NAME = "AskUserQuestion"
+# 课程共用资产模板（course.css/course.js/mermaid.min.js，vendored 自 courses/rag/assets/）：
+# 渲染产物固定引用 assets/ 三件套，工作区不预置则 validate 必挂 LINK_TARGET_MISSING
+ASSETS_TEMPLATE = Path(__file__).resolve().parent.parent / "vendor" / "assets-template"
 
 
 def build_answer_map(questions: list, answer_list: list) -> dict:
@@ -132,14 +135,19 @@ class SessionDriver:
         """建工作区并布线 skill：vendored skill symlink 进 cwd/.claude/skills/。
 
         幂等：已布线的工作区重复调用无副作用。每门课一个 cwd，skill 布线天然隔离。
-        同时建 CLI 隔离配置目录 .claude-config（见 build_options 的隔离说明）。
+        同时建 CLI 隔离配置目录 .claude-config（见 build_options 的隔离说明），
+        并预置课程资产三件套（渲染产物固定引用，缺了 validate 必挂）。
         """
+        import shutil
+
         skills_dir = workspace / ".claude" / "skills"
         skills_dir.mkdir(parents=True, exist_ok=True)
         link = skills_dir / SKILL_NAME
         if not link.exists():
             link.symlink_to(self._vendor_skills / SKILL_NAME, target_is_directory=True)
         (workspace / ".claude-config").mkdir(exist_ok=True)
+        if ASSETS_TEMPLATE.is_dir() and not (workspace / "assets").exists():
+            shutil.copytree(ASSETS_TEMPLATE, workspace / "assets")
         return workspace
 
     # ---- options 组装 ----

@@ -27,18 +27,31 @@ ASK_PROMPT = (
     "然后用一句话结束。不要做其他任何事。"
 )
 
-# 开课草案收敛 prompt（19 号票）：表单要素 → MISSION.md + COURSE-GENERATION-SPEC.md
+# 开课草案收敛 prompt（19 号票）：表单要素 → workspace/ 下的任务定义两件套
+# （validate-course.mjs 的必需路径检查按 skill 布局要求 workspace/ 子目录）
 DRAFT_PROMPT = (
     "请读取 teach-yourself-skill 的 SKILL.md 及其任务定义相关参考，把站长在网页"
-    "表单里填的开课要素收敛成两份草案文件，写到当前工作区根目录：\n"
-    "1. MISSION.md（任务定义）\n"
-    "2. COURSE-GENERATION-SPEC.md（课程生成规格）\n"
+    "表单里填的开课要素收敛成两份草案文件，写到当前工作区的 workspace/ 子目录：\n"
+    "1. workspace/MISSION.md（任务定义）\n"
+    "2. workspace/COURSE-GENERATION-SPEC.md（课程生成规格）\n"
     "表单要素（JSON）：{form_json}\n"
     "只写这两份草案文件，不要开始生成任何课程内容。写完用一句话汇报。"
 )
 
+# 整课规划 prompt（20 号票）：锁定后产 course.json + 蓝图（章列表的唯一来源）
+PLAN_PROMPT = (
+    "请读当前工作区 workspace/ 下的 MISSION.md 与 COURSE-GENERATION-SPEC.md，"
+    "按 MISSION 的时长要求做出整课规划，写到当前工作区：\n"
+    "1. course.json——顶层课程元数据，lessons 数组列出全部章节"
+    "（每章 number/title/summary/href/markdown 路径，markdown 放 lessons/ 下）；\n"
+    "2. workspace/COURSE-BLUEPRINT.md（课程蓝图）。\n"
+    "只做规划，不写任何章节正文。写完用一句话汇报总章数。"
+)
+
 # 开课任务的工作区根（每任务一个独立目录，互不串台）
 WORKSPACES_DIR = Path("workspaces")
+# skill 布局：任务定义文档放工作区的 workspace/ 子目录（validate 必需路径检查）
+WORKSPACE_DOCS = "workspace"
 MISSION_FILE = "MISSION.md"
 SPEC_FILE = "COURSE-GENERATION-SPEC.md"
 # 表单必填要素（开课方向锁定的最小集）
@@ -49,10 +62,18 @@ VALID_GATE_MODES = ("auto", "batch")
 PAGES_DIR = Path(__file__).resolve().parent / "pages"
 
 # 任务终态：SSE 推完全部事件后关流（20/21 号票扩展更多状态时同步维护）。
-# deferred 也是「本阶段结束」——挂起等站长审核可能几小时，SSE 应关流（页面回放态）。
-# locked 同理：锁定后等 20/21 的循环引擎接手，期间过程页呈回放态而非空转 ping。
-# 前端不自带词表——回放 JSON 的 terminal 字段与 SSE end 帧都以这里为唯一真相源。
-TERMINAL_STATUSES = {"session_done", "completed", "failed", "deferred", "locked"}
+# deferred/locked 是「本阶段结束」的挂起等站长态；generated/needs_human 是
+# 生成循环的两个出口（完成/转人工）。前端不自带词表——回放 JSON 的 terminal
+# 字段与 SSE end 帧都以这里为唯一真相源。
+TERMINAL_STATUSES = {
+    "session_done",
+    "completed",
+    "failed",
+    "deferred",
+    "locked",
+    "generated",
+    "needs_human",
+}
 # SSE 轮询间隔（秒）：单进程自用，0.5s 的推流延迟足够「实时」
 SSE_POLL_SECONDS = 0.5
 
@@ -244,12 +265,13 @@ def create_app(store: EventStore | None = None) -> FastAPI:
         return {"task_id": task_id, "process_url": f"/process/{task_id}"}
 
     def _read_draft_files(workspace: Path) -> dict:
-        """读草案两件套（缺文件给空串，前端可先编辑占位）。"""
+        """读草案两件套（skill 布局在 workspace/ 子目录；缺文件给空串）。"""
+        docs = workspace / WORKSPACE_DOCS
         return {
-            "mission_md": (workspace / MISSION_FILE).read_text(encoding="utf-8")
-            if (workspace / MISSION_FILE).is_file() else "",
-            "spec_md": (workspace / SPEC_FILE).read_text(encoding="utf-8")
-            if (workspace / SPEC_FILE).is_file() else "",
+            "mission_md": (docs / MISSION_FILE).read_text(encoding="utf-8")
+            if (docs / MISSION_FILE).is_file() else "",
+            "spec_md": (docs / SPEC_FILE).read_text(encoding="utf-8")
+            if (docs / SPEC_FILE).is_file() else "",
         }
 
     @protected.get("/api/tasks/{task_id}/draft")
@@ -259,7 +281,6 @@ def create_app(store: EventStore | None = None) -> FastAPI:
         if task is None:
             raise HTTPException(status_code=404, detail="任务不存在")
         ws = Path(task["workspace"]) if task.get("workspace") else None
-        # drafting 会话跑完（session_done）即草案就绪；failed 也让站长看到现场
         return {
             "status": task["status"],
             "gate_mode": task.get("gate_mode"),
@@ -280,27 +301,59 @@ def create_app(store: EventStore | None = None) -> FastAPI:
         ws = Path(task["workspace"]) if task.get("workspace") else None
         if ws is None:
             raise HTTPException(status_code=409, detail="任务无工作区")
+        docs = ws / WORKSPACE_DOCS
+        docs.mkdir(exist_ok=True)
         for key, filename in (("mission_md", MISSION_FILE), ("spec_md", SPEC_FILE)):
             if isinstance(body.get(key), str):
-                (ws / filename).write_text(body[key], encoding="utf-8")
+                (docs / filename).write_text(body[key], encoding="utf-8")
         return {"status": "saved"}
 
     @protected.post("/api/tasks/{task_id}/lock")
-    def lock_draft(task_id: str) -> dict:
+    async def lock_draft(task_id: str, request: Request) -> dict:
         """锁定任务定义：开跑前方向锁死。gate_mode 决定走全自动（20）还是逐批（21）。"""
         task = store.get_task(task_id)
         if task is None:
             raise HTTPException(status_code=404, detail="任务不存在")
-        # 只允许收敛完成（session_done）的任务锁定；drafting 中/failed/已锁一律拒绝
-        if task["status"] != "session_done":
+        # generating 拒绝双跑；locked 允许重触发（上次点火失败/重启后救场）；
+        # 其余（drafting 中 / failed / 已完成）不可锁定
+        if task["status"] == "generating":
+            raise HTTPException(status_code=409, detail="生成循环已在跑，勿重复点火")
+        if task["status"] not in ("session_done", "locked"):
             raise HTTPException(
                 status_code=409,
                 detail=f"当前状态 {task['status']} 不可锁定（收敛中稍后；failed 请弃单重开）",
             )
         store.update_task(task_id, status="locked")
+        gate_mode = task.get("gate_mode")
+
+        # 全自动模式：锁定即点火批次生成循环（21 号票接 batch 模式的验收挂起点）。
+        # generating 在此同步置位：防二次 lock 双跑，且规划会话期间 SSE 不因
+        # locked 被当终态关流。
+        if gate_mode == "auto":
+            from app.batch_loop import resume_generation
+
+            store.update_task(task_id, status="generating")
+
+            driver = _make_draft_driver(request)
+            ws = Path(task["workspace"])
+
+            async def run() -> None:
+                try:
+                    # 规划会话产 course.json（章列表唯一来源），再进批次循环
+                    #（循环重入复用崩溃续跑同一条路径，解析兜底在那边统一处理）
+                    await driver.run_session(task_id, PLAN_PROMPT, cwd=ws)
+                    if not await resume_generation(
+                        task_id, store=store, driver=driver
+                    ):
+                        raise RuntimeError("规划会话未产出可用章列表")
+                except Exception as e:
+                    print(f"❌ 任务 {task_id} 生成循环失败：{e}")
+                    store.update_task(task_id, status="failed")
+
+            hold_background(asyncio.create_task(run()))
         return {
             "status": "locked",
-            "gate_mode": task.get("gate_mode"),
+            "gate_mode": gate_mode,
             "process_url": f"/process/{task_id}",
         }
 
