@@ -25,6 +25,12 @@ ResumeRunner = Callable[[str, str, Path, str], Awaitable[None]]
 _background: set[asyncio.Task] = set()
 
 
+def hold_background(task: asyncio.Task) -> None:
+    """公开的强引用登记口（main 里的 draft 收敛等后台任务走此机制）。"""
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+
+
 async def scan_and_dispatch(
     store: EventStore,
     driver: SessionDriver,

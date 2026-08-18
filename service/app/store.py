@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     session_id  TEXT,
     prompt      TEXT,          -- 开课指令（崩溃恢复 resume 时复用）
     workspace   TEXT,          -- 会话工作区路径（resume 续跑要在原 cwd 布线 skill）
+    gate_mode   TEXT,          -- 闸门模式：auto（全自动）/ batch（逐批验收，19 号票锁定）
     checkpoint  TEXT,          -- 批次 checkpoint（JSON：批号/已完成章）
     quality     TEXT,          -- 质检记录（JSON：各批各阶段结果）
     created_at  TEXT NOT NULL DEFAULT (datetime('now')),
@@ -51,7 +52,7 @@ CREATE TABLE IF NOT EXISTS questions (
 DEFAULT_DB_PATH = Path("gen.db")
 
 # tasks 表的可迁移列（与上方 _SCHEMA 中 tasks 定义保持同步：加列两处一起改）
-TASKS_MIGRATABLE_COLUMNS = ("prompt", "workspace", "checkpoint", "quality")
+TASKS_MIGRATABLE_COLUMNS = ("prompt", "workspace", "gate_mode", "checkpoint", "quality")
 
 
 class EventStore:
@@ -120,6 +121,7 @@ class EventStore:
         session_id: str | None = None,
         prompt: str | None = None,
         workspace: str | None = None,
+        gate_mode: str | None = None,
         checkpoint: dict | None = None,
         quality: dict | None = None,
     ) -> None:
@@ -132,6 +134,9 @@ class EventStore:
         if session_id is not None:
             sets.append("session_id = ?")
             params.append(session_id)
+        if gate_mode is not None:
+            sets.append("gate_mode = ?")
+            params.append(gate_mode)
         if workspace is not None:
             sets.append("workspace = ?")
             params.append(workspace)

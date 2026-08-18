@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
@@ -17,7 +18,7 @@ from app.config import get_jwt_secret
 from app.driver import DriverError, SessionDriver, build_answer_map  # noqa: F401（build_answer_map 供测试消费）
 from app.questions import QuestionBroker
 from app.store import DEFAULT_DB_PATH, EventStore
-from app.supervisor import scan_and_dispatch
+from app.supervisor import hold_background, scan_and_dispatch
 
 # 诱导 AskUserQuestion 的测试 prompt（17 号票端到端演示，demo 路由与 demo 脚本共用）
 ASK_PROMPT = (
@@ -26,13 +27,32 @@ ASK_PROMPT = (
     "然后用一句话结束。不要做其他任何事。"
 )
 
+# 开课草案收敛 prompt（19 号票）：表单要素 → MISSION.md + COURSE-GENERATION-SPEC.md
+DRAFT_PROMPT = (
+    "请读取 teach-yourself-skill 的 SKILL.md 及其任务定义相关参考，把站长在网页"
+    "表单里填的开课要素收敛成两份草案文件，写到当前工作区根目录：\n"
+    "1. MISSION.md（任务定义）\n"
+    "2. COURSE-GENERATION-SPEC.md（课程生成规格）\n"
+    "表单要素（JSON）：{form_json}\n"
+    "只写这两份草案文件，不要开始生成任何课程内容。写完用一句话汇报。"
+)
+
+# 开课任务的工作区根（每任务一个独立目录，互不串台）
+WORKSPACES_DIR = Path("workspaces")
+MISSION_FILE = "MISSION.md"
+SPEC_FILE = "COURSE-GENERATION-SPEC.md"
+# 表单必填要素（开课方向锁定的最小集）
+REQUIRED_FORM_KEYS = ("topic", "gate_mode")
+VALID_GATE_MODES = ("auto", "batch")
+
 # 过程页等静态壳的存放处（页面壳公开、数据全走 JWT API）
 PAGES_DIR = Path(__file__).resolve().parent / "pages"
 
 # 任务终态：SSE 推完全部事件后关流（20/21 号票扩展更多状态时同步维护）。
 # deferred 也是「本阶段结束」——挂起等站长审核可能几小时，SSE 应关流（页面回放态）。
+# locked 同理：锁定后等 20/21 的循环引擎接手，期间过程页呈回放态而非空转 ping。
 # 前端不自带词表——回放 JSON 的 terminal 字段与 SSE end 帧都以这里为唯一真相源。
-TERMINAL_STATUSES = {"session_done", "completed", "failed", "deferred"}
+TERMINAL_STATUSES = {"session_done", "completed", "failed", "deferred", "locked"}
 # SSE 轮询间隔（秒）：单进程自用，0.5s 的推流延迟足够「实时」
 SSE_POLL_SECONDS = 0.5
 
@@ -68,6 +88,11 @@ def create_app(store: EventStore | None = None) -> FastAPI:
     def process_page(task_id: str) -> HTMLResponse:
         """实时过程页壳（公开）；所有过程数据走 JWT 保护的 API，未登录只见空壳。"""
         return HTMLResponse((PAGES_DIR / "process.html").read_text(encoding="utf-8"))
+
+    @app.get("/course/new", response_class=HTMLResponse)
+    def course_form_page() -> HTMLResponse:
+        """开课表单页壳（公开）；提交/草案/锁定全走 JWT 保护的 API。"""
+        return HTMLResponse((PAGES_DIR / "course-form.html").read_text(encoding="utf-8"))
 
     # 受保护路由器：新端点一律注册到这里（默认带 JWT 依赖）；
     # 要开公开端点必须站长明确同意（见 service/README.md），不要直接挂到 app 上。
@@ -141,12 +166,7 @@ def create_app(store: EventStore | None = None) -> FastAPI:
         existing = store.get_task(task_id)
         if existing and existing.get("status") not in TERMINAL_STATUSES:
             raise HTTPException(status_code=409, detail="demo 会话仍在进行，先答完或等终态")
-        driver = SessionDriver(
-            store=store,
-            broker=request.app.state.broker,
-            base_url=os.environ.get("DEMO_BASE_URL") or None,
-            model=os.environ.get("DEMO_MODEL") or None,
-        )
+        driver = _make_draft_driver(request)
         workspace = driver.prepare_workspace(Path("demo-workspace"))
         store.create_task(task_id, slug="demo-ask")
         store.update_task(
@@ -172,6 +192,117 @@ def create_app(store: EventStore | None = None) -> FastAPI:
         # 持引用防 GC 回收后台任务
         request.app.state.demo_task = asyncio.create_task(run())
         return {"task_id": task_id}
+
+    # ---- 开课表单与任务定义锁定（19 号票） ----
+
+    def _make_draft_driver(request: Request):
+        """开课收敛会话的 driver：环境凭证 + 可选兼容端点。"""
+        import os
+
+        return SessionDriver(
+            store=store,
+            broker=request.app.state.broker,
+            base_url=os.environ.get("DEMO_BASE_URL") or None,
+            model=os.environ.get("DEMO_MODEL") or None,
+        )
+
+    @protected.post("/api/tasks/draft")
+    async def create_draft(body: dict, request: Request) -> dict:
+        """开课表单提交：建任务 + 后台 SDK 会话把表单收敛成 MISSION/SPEC 草案。"""
+        missing = [k for k in REQUIRED_FORM_KEYS if not body.get(k)]
+        if missing:
+            raise HTTPException(status_code=422, detail=f"缺少必填要素：{', '.join(missing)}")
+        if body["gate_mode"] not in VALID_GATE_MODES:
+            raise HTTPException(
+                status_code=422, detail=f"gate_mode 只能是 {'/'.join(VALID_GATE_MODES)}"
+            )
+        task_id = f"course-{uuid.uuid4().hex[:8]}"
+        driver = _make_draft_driver(request)
+        workspace = driver.prepare_workspace(WORKSPACES_DIR / task_id)
+        store.create_task(task_id, slug=task_id)
+        store.update_task(
+            task_id,
+            status="drafting",
+            prompt=DRAFT_PROMPT.format(
+                form_json=json.dumps(body, ensure_ascii=False)
+            ),
+            workspace=str(workspace.resolve()),
+            gate_mode=body["gate_mode"],
+        )
+
+        async def run() -> None:
+            try:
+                await driver.run_session(
+                    task_id, store.get_task(task_id)["prompt"], cwd=workspace,
+                    max_turns=24, max_budget_usd=1.0,
+                )
+            except Exception:
+                store.update_task(task_id, status="failed")
+
+        bg = asyncio.create_task(run())
+        hold_background(bg)
+        return {"task_id": task_id, "process_url": f"/process/{task_id}"}
+
+    def _read_draft_files(workspace: Path) -> dict:
+        """读草案两件套（缺文件给空串，前端可先编辑占位）。"""
+        return {
+            "mission_md": (workspace / MISSION_FILE).read_text(encoding="utf-8")
+            if (workspace / MISSION_FILE).is_file() else "",
+            "spec_md": (workspace / SPEC_FILE).read_text(encoding="utf-8")
+            if (workspace / SPEC_FILE).is_file() else "",
+        }
+
+    @protected.get("/api/tasks/{task_id}/draft")
+    def get_draft(task_id: str) -> dict:
+        """回显草案（过程页/编辑器共用；收敛完成后自动可编辑）。"""
+        task = store.get_task(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        ws = Path(task["workspace"]) if task.get("workspace") else None
+        # drafting 会话跑完（session_done）即草案就绪；failed 也让站长看到现场
+        return {
+            "status": task["status"],
+            "gate_mode": task.get("gate_mode"),
+            **(_read_draft_files(ws) if ws else {"mission_md": "", "spec_md": ""}),
+        }
+
+    @protected.put("/api/tasks/{task_id}/draft")
+    def save_draft(task_id: str, body: dict) -> dict:
+        """站长在线编辑草案：整份覆盖写回工作区文件（收敛中拒绝，防覆盖未完稿）。"""
+        task = store.get_task(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        if task["status"] in ("locked", "drafting"):
+            raise HTTPException(
+                status_code=409,
+                detail=f"当前状态 {task['status']} 不可编辑（锁定后只读、收敛中防覆盖）",
+            )
+        ws = Path(task["workspace"]) if task.get("workspace") else None
+        if ws is None:
+            raise HTTPException(status_code=409, detail="任务无工作区")
+        for key, filename in (("mission_md", MISSION_FILE), ("spec_md", SPEC_FILE)):
+            if isinstance(body.get(key), str):
+                (ws / filename).write_text(body[key], encoding="utf-8")
+        return {"status": "saved"}
+
+    @protected.post("/api/tasks/{task_id}/lock")
+    def lock_draft(task_id: str) -> dict:
+        """锁定任务定义：开跑前方向锁死。gate_mode 决定走全自动（20）还是逐批（21）。"""
+        task = store.get_task(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        # 只允许收敛完成（session_done）的任务锁定；drafting 中/failed/已锁一律拒绝
+        if task["status"] != "session_done":
+            raise HTTPException(
+                status_code=409,
+                detail=f"当前状态 {task['status']} 不可锁定（收敛中稍后；failed 请弃单重开）",
+            )
+        store.update_task(task_id, status="locked")
+        return {
+            "status": "locked",
+            "gate_mode": task.get("gate_mode"),
+            "process_url": f"/process/{task_id}",
+        }
 
     @app.on_event("startup")
     async def resume_unfinished() -> None:

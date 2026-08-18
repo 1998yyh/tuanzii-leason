@@ -116,6 +116,78 @@ def test_answer_missing_question_404(client: TestClient, store: EventStore):
     )
 
 
+# ---- 开课表单与任务定义锁定（19 号票） ----
+
+DRAFT_FORM = {
+    "topic": "从零玩转 SQLite",
+    "gate_mode": "auto",
+    "audience": "有编程基础的初中级开发者",
+    "goals": "能独立设计并调优 SQLite 应用",
+    "duration": "16 章",
+    "char_threshold": "8000 有效字符/章",
+    "deliverable": "Markdown 课时 + 可运行示例",
+    "publish_permission": "站长确认后发布",
+    "stop_conditions": "连续三轮 blocker 转人工",
+}
+
+
+def test_draft_task_flow(
+    client: TestClient,
+    store: EventStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """draft 任务：建（drafting）→ 收敛完成 → 编辑保存 → 锁定（locked+gate_mode）。
+    假 API key 让后台收敛会话停在慢启动，drafting 状态在测试窗口内稳定。"""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-not-real")
+    resp = client.post("/api/tasks/draft", headers=AUTH, json=DRAFT_FORM)
+    assert resp.status_code == 200
+    task_id = resp.json()["task_id"]
+
+    # 收敛未跑完时查草案：状态 drafting（草案文件可能还没写完）
+    body = client.get(f"/api/tasks/{task_id}/draft", headers=AUTH).json()
+    assert body["status"] == "drafting"
+
+    # 手动把任务推到收敛完成（离线测试不等真 SDK）
+    store.update_task(task_id, status="session_done")
+    ws = store.get_task(task_id)["workspace"]
+    Path(ws, "MISSION.md").write_text("# 任务（在线编辑后）", encoding="utf-8")
+
+    # 在线编辑保存：整份写回工作区文件
+    resp = client.put(
+        f"/api/tasks/{task_id}/draft",
+        headers=AUTH,
+        json={"mission_md": "# 任务（编辑版）", "spec_md": "# 规格（编辑版）"},
+    )
+    assert resp.status_code == 200
+    assert Path(ws, "MISSION.md").read_text(encoding="utf-8") == "# 任务（编辑版）"
+
+    # 锁定：状态 + 闸门模式落库
+    resp = client.post(f"/api/tasks/{task_id}/lock", headers=AUTH)
+    assert resp.status_code == 200
+    task = store.get_task(task_id)
+    assert task["status"] == "locked"
+    assert task["gate_mode"] == "auto"
+
+
+def test_lock_rejects_non_ready_draft(
+    client: TestClient, store: EventStore, monkeypatch: pytest.MonkeyPatch
+):
+    """草案未就绪（drafting 中）锁定与编辑均 409（防覆盖未完稿）。"""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-not-real")
+    resp = client.post("/api/tasks/draft", headers=AUTH, json=DRAFT_FORM)
+    task_id = resp.json()["task_id"]  # 还在 drafting
+    assert (
+        client.post(f"/api/tasks/{task_id}/lock", headers=AUTH).status_code == 409
+    )
+    assert (
+        client.put(
+            f"/api/tasks/{task_id}/draft", headers=AUTH, json={"mission_md": "抢跑"}
+        ).status_code
+        == 409
+    )
+
+
 def test_stream_requires_token(client: TestClient):
     assert client.get("/api/tasks/t1/events/stream").status_code == 401
 

@@ -50,6 +50,11 @@ cd service && node --test vendor/validate-course.test.mjs
 | `GET /api/tasks/{id}/questions` | Bearer access token | 提问列表 + 当前 open 挂起项 |
 | `POST /api/tasks/{id}/questions/{qid}/answer` | Bearer access token | 站长答题：唤醒挂起的会话（updated_input 注入恢复） |
 | `POST /api/demo/ask-session` | Bearer access token | 演示：起必触发提问的测试会话（重复起 409） |
+| `GET /course/new` | 壳公开 | 开课表单页（19 号票） |
+| `POST /api/tasks/draft` | Bearer access token | 表单提交：建任务 + 后台 SDK 收敛 MISSION/SPEC 草案 |
+| `GET /api/tasks/{id}/draft` | Bearer access token | 回显草案（收敛完成前为空） |
+| `PUT /api/tasks/{id}/draft` | Bearer access token | 在线编辑草案（收敛中/锁定后 409） |
+| `POST /api/tasks/{id}/lock` | Bearer access token | 锁定任务定义（gate_mode 落库，返回过程页地址） |
 
 > 新端点一律注册到 `app/main.py` 的 `protected` 路由器（默认带 JWT 依赖）；
 > 开公开端点必须站长明确同意，不要直接挂到 app 上。
