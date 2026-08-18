@@ -1,0 +1,6 @@
+# 生成服务运行时依赖（Python ≥3.10；顶层依赖精确锁定，传递依赖由 pip 解析）
+# 安装：pip install -r requirements.txt
+fastapi==0.141.1
+uvicorn==0.52.3
+claude-agent-sdk==0.2.139
+PyJWT==2.13.0
