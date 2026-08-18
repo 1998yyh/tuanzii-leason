@@ -33,12 +33,18 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_events_task ON events(task_id, id);
 """
 
+# 服务默认状态库路径（相对服务工作目录 service/；测试/演示显式注入 tmp 库）
+DEFAULT_DB_PATH = Path("gen.db")
+
 
 class EventStore:
     """任务与事件的 SQLite 存储。"""
 
     def __init__(self, db_path: Path):
-        self._conn = sqlite3.connect(db_path)
+        # check_same_thread=False：SSE generator 跑在事件循环线程、写入可能在
+        # 别的线程。单进程自用、写频低，暂不加锁；并发写撞车时 sqlite 会抛
+        # OperationalError，届时有真实并发需求再补串行化。
+        self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
@@ -46,28 +52,28 @@ class EventStore:
     # ---- 事件 ----
 
     def append_events(self, task_id: str, events: list[GenEvent]) -> None:
-        """批量落库（一次会话消息的产物一个事务写完）。"""
-        rows = [
-            (task_id, e.kind.value, json.dumps(e.payload, ensure_ascii=False))
-            for e in events
-        ]
+        """落库（一个事务写完）；seq 是库内自增 id，读回时由 query_events 携带。"""
         with self._conn:
             self._conn.executemany(
-                "INSERT INTO events (task_id, kind, payload) VALUES (?, ?, ?)", rows
+                "INSERT INTO events (task_id, kind, payload) VALUES (?, ?, ?)",
+                [
+                    (task_id, e.kind.value, json.dumps(e.payload, ensure_ascii=False))
+                    for e in events
+                ],
             )
 
     def query_events(
-        self, task_id: str, kind: EventKind | None = None
+        self, task_id: str, kind: EventKind | None = None, after_seq: int = 0
     ) -> list[GenEvent]:
-        """按任务读回事件（写入顺序），可按 kind 过滤。"""
-        sql = "SELECT kind, payload FROM events WHERE task_id = ?"
-        params: list[Any] = [task_id]
+        """按任务读回事件（写入顺序），可按 kind 过滤、按 seq 增量（SSE 轮询口）。"""
+        sql = "SELECT id, kind, payload FROM events WHERE task_id = ? AND id > ?"
+        params: list[Any] = [task_id, after_seq]
         if kind is not None:
             sql += " AND kind = ?"
             params.append(kind.value)
         sql += " ORDER BY id"
         return [
-            GenEvent(EventKind(row["kind"]), json.loads(row["payload"]))
+            GenEvent(EventKind(row["kind"]), json.loads(row["payload"]), seq=row["id"])
             for row in self._conn.execute(sql, params)
         ]
 

@@ -31,10 +31,15 @@ class EventKind(str, Enum):
 
 @dataclass(frozen=True)
 class GenEvent:
-    """一条生成过程事件；payload 必须 JSON 可序列化（落 SQLite）。"""
+    """一条生成过程事件；payload 必须 JSON 可序列化（落 SQLite）。
+
+    seq 是库内全局自增序号：append 时由 store 填充（内存构造默认 0），
+    SSE / 回放消费端靠它做增量与去重。
+    """
 
     kind: EventKind
     payload: dict[str, Any] = field(default_factory=dict)
+    seq: int = 0
 
 
 def classify_message(msg: AssistantMessage) -> list[GenEvent]:

@@ -27,3 +27,6 @@ service/.venv/
 # SDK 演示副产物（demo_session.py 的临时工作区与事件库）
 service/demo-workspace/
 service/demo-events.db
+
+# 服务默认状态库（SQLite，运行时生成）
+service/gen.db

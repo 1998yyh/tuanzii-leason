@@ -66,3 +66,20 @@ def test_task_lifecycle(store: EventStore):
     assert task["slug"] == "demo-course"
     assert task["status"] == "running"
     assert task["session_id"] == "sess-abc"
+
+
+def test_query_events_seq_and_after_seq(store: EventStore):
+    """事件带库内 seq（全局自增）回传；after_seq 增量查询（SSE 轮询的消费口）。"""
+    store.append_events(
+        "t1",
+        [
+            GenEvent(EventKind.TEXT, {"text": "一"}),
+            GenEvent(EventKind.TOOL, {"name": "Read"}),
+        ],
+    )
+    events = store.query_events("t1")
+    assert [e.seq for e in events] == sorted(e.seq for e in events)
+    assert events[0].seq != events[1].seq
+    # 增量：只要第一条之后的新事件
+    tail = store.query_events("t1", after_seq=events[0].seq)
+    assert [e.payload["name"] for e in tail] == ["Read"]

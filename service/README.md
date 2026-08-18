@@ -42,7 +42,24 @@ cd service && node --test vendor/validate-course.test.mjs
 | 端点 | 鉴权 | 说明 |
 |---|---|---|
 | `GET /health` | 公开 | 探活 |
+| `GET /process/{task_id}` | 壳公开（数据全在 API 护门后） | 实时过程页（B 单流时间线 + C 章节泳道混搭） |
 | `GET /api/me` | Bearer access token | 回显 sub，兼作鉴权链路自检 |
+| `GET /api/tasks/{id}/events` | Bearer access token | 回放 JSON：任务状态 + 按 seq 保序全量事件 |
+| `GET /api/tasks/{id}/events/stream` | Bearer access token | SSE 实时流：历史 → 增量 → 任务终态推 `end` 关流 |
 
 > 新端点一律注册到 `app/main.py` 的 `protected` 路由器（默认带 JWT 依赖）；
 > 开公开端点必须站长明确同意，不要直接挂到 app 上。
+>
+> 事件 payload 约定：`ch`（章号）与 `phase`（六阶段之一）是过程页泳道的消费字段，
+> 生成侧（20/21 号票）写入事件时带上。
+
+## 样例事件源（过程页体验）
+
+```bash
+cd service
+.venv/bin/python seed_sample_events.py         # 一次性灌入 → 打开过程页看回放
+.venv/bin/python seed_sample_events.py --live  # 逐条落库 → 开着过程页看实时流
+```
+
+过程页地址：`http://127.0.0.1:9100/process/sample-demo`（需 access token；seed
+脚本会在设置了 `JWT_SECRET` 的环境里现签一个体验 token 打印出来）。

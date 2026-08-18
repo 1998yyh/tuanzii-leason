@@ -1,0 +1,122 @@
+"""过程页 API：SSE 实时流与回放 JSON（JWT 护门之后，对齐 12 号票的护门）。"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.events import EventKind, GenEvent
+from app.main import create_app
+from app.store import EventStore
+from tests.token_factory import make_token
+
+AUTH = {"Authorization": f"Bearer {make_token(sub='chief')}"}
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> EventStore:
+    return EventStore(tmp_path / "proc.db")
+
+
+@pytest.fixture
+def client(store: EventStore) -> TestClient:
+    return TestClient(create_app(store=store))
+
+
+def _seed(store: EventStore, task_id: str, *, status: str, n_events: int = 3) -> None:
+    store.create_task(task_id, slug="demo-course")
+    store.append_events(
+        task_id,
+        [
+            GenEvent(
+                EventKind.TEXT,
+                {"text": f"事件{i}", "ch": "01", "phase": "写正文"},
+            )
+            for i in range(n_events)
+        ],
+    )
+    store.update_task(task_id, status=status)
+
+
+def test_events_json_requires_token(client: TestClient):
+    """未登录：过程数据 401（页面壳公开但数据全在护门后）。"""
+    assert client.get("/api/tasks/t1/events").status_code == 401
+
+
+def test_events_json_returns_history(client: TestClient, store: EventStore):
+    """回放 JSON：按 seq 保序返回，任务状态 + 终态判定随行（terminal 为唯一真相源）。"""
+    _seed(store, "t1", status="completed")
+    resp = client.get("/api/tasks/t1/events", headers=AUTH)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["task"]["status"] == "completed"
+    assert body["terminal"] is True
+    seqs = [e["seq"] for e in body["events"]]
+    assert seqs == sorted(seqs) and len(seqs) == 3
+    assert body["events"][0]["kind"] == "text"
+    assert body["events"][0]["payload"]["ch"] == "01"
+
+
+def test_events_json_running_task_not_terminal(client: TestClient, store: EventStore):
+    """运行中任务：terminal=false（前端据此订阅实时流）。"""
+    _seed(store, "t2", status="running")
+    body = client.get("/api/tasks/t2/events", headers=AUTH).json()
+    assert body["terminal"] is False
+
+
+def test_events_404_for_missing_task(client: TestClient):
+    """任务不存在：JSON 与 SSE 都 404（SSE 不对幽灵任务无限轮询）。"""
+    assert client.get("/api/tasks/ghost/events", headers=AUTH).status_code == 404
+    assert client.get("/api/tasks/ghost/events/stream", headers=AUTH).status_code == 404
+
+
+def test_stream_requires_token(client: TestClient):
+    assert client.get("/api/tasks/t1/events/stream").status_code == 401
+
+
+def test_stream_terminal_task_replays_then_closes(
+    client: TestClient, store: EventStore
+):
+    """终态任务：SSE 先推全部历史再发 end 关流（静态回放的数据通路）。"""
+    _seed(store, "t1", status="completed", n_events=3)
+    with client.stream(
+        "GET", "/api/tasks/t1/events/stream", headers=AUTH
+    ) as resp:
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith("text/event-stream")
+        text = "".join(chunk for chunk in resp.iter_text())
+    data_lines = [ln for ln in text.splitlines() if ln.startswith("data: ")]
+    assert len(data_lines) == 4  # 3 条历史 + end 帧
+    assert "event: end" in text
+    first = json.loads(data_lines[0][6:])
+    assert first["kind"] == "text" and first["seq"] > 0
+
+
+def test_stream_pushes_new_events_until_terminal(
+    client: TestClient, store: EventStore
+):
+    """实时增量：流开着时落新事件 → 推送；任务转终态 → 推 end 关流。"""
+    _seed(store, "t1", status="running", n_events=1)
+
+    def late_writer():
+        time.sleep(0.6)  # 等 SSE 连上并完成首轮历史推送
+        store.append_events(
+            "t1", [GenEvent(EventKind.QUALITY, {"errors": 0, "ch": "02", "phase": "phase-1"})]
+        )
+        store.update_task("t1", status="completed")
+
+    threading.Thread(target=late_writer, daemon=True).start()
+    with client.stream("GET", "/api/tasks/t1/events/stream", headers=AUTH) as resp:
+        text = "".join(chunk for chunk in resp.iter_text())
+    kinds = [
+        json.loads(ln[6:])["kind"]
+        for ln in text.splitlines()
+        if ln.startswith("data: ") and '"kind"' in ln
+    ]
+    assert kinds == ["text", "quality"]  # 历史 1 条 + 实时新增 1 条
+    assert "event: end" in text
