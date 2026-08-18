@@ -109,3 +109,7 @@ Claude Agent SDK 能否驱动 teach-yourself-skill 的在线化全流程，并�
 **Agent SDK 能扛起这个服务，推荐 Python 版。** 三条硬需求全部有官方一手机制：skill 加载（`setting_sources`+`skills` 或 local plugin）、流式事件（`include_partial_messages` 的 StreamEvent + ThinkingBlock/ToolUseBlock 分类捕获）、挂起/恢复/注入（AskUserQuestion+canUseTool 无限期挂起、defer+resume 跨进程恢复、ClaudeSDKClient turn 边界注入、interrupt 打断），长任务有自动压缩+落盘+SessionStore 托管文档背书。
 
 **最大风险点是凭证合规，不是技术**：订阅 OAuth 被 2026-02 消费者条款字面禁止用于 Agent SDK，2026-06 的计费拆分虽暂停但随时可能重启——自用服务应直接上 API key 按量计费，并在架构上把凭证做成可替换的环境变量。次要风险：(1) thinking 文本在 Opus 4.7+ 默认只给签名，要显式 `display: "summarized"`；(2) 子 agent 无 token 级流式增量、也不支持 AskUserQuestion——skill 若重派生子 agent，网页端的"过程可见"和"中途提问"都会降档，建议约束 skill 在主线程跑生成主流程；(3) Python 独立 `query()` 不支持 interrupt，必须全程 `ClaudeSDKClient`。
+
+### 补充（2026-08-18，选型再确认）
+
+消解 06 后站长两连问：为什么不用裸 LLM 接口、为什么不用 Claude Code CLI 驱动。答疑结论维持本 ticket 选型：(a) 裸 Messages API 只有一问一答，挂起状态机/工具循环/skill 机制全要手写，等于自制迷你 Claude Code；(b) CLI headless 的 stream-json 确实流得出 thinking/tool_use（与 SDK 同引擎，thinking 全文同样受 `display` 规则限制），但事件格式随 CLI 版本漂移、无稳定承诺，服务还得当子进程保姆；SDK 是同引擎的语义版本化库 API。**站长明确拍板：不使用 Claude Code CLI 子进程驱动路线，裸 LLM 接口路线亦排除——驱动方式锁定 Agent SDK（Python）。**
