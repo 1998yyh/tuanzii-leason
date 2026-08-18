@@ -8,6 +8,13 @@
 | `validate-course.mjs` | `~/.agents/skills/teach-yourself-skill/scripts/validate-course.mjs` | `42e95e49a62a65321806e4e76dd05bbcef6be34c441ba3201fbf819b66d46900` | 2026-08-18 |
 | `validate-course.test.mjs` | `~/.agents/skills/teach-yourself-skill/scripts/validate-course.test.mjs` | `3464992fdd299778c4be1f4889c11db067ec07171091ccc0d5e159564f44accc` | 2026-08-18 |
 | `render.mjs` | `courses/rag/workspace/scripts/render.mjs`（skill workspace 实例） | `439df1b06f903ea08e5422c3fe074ecc474ef6b5e767cd5eea7b3167492e9f2a` | 2026-08-18 |
+| `skills/teach-yourself-skill/`（整目录） | `~/.agents/skills/teach-yourself-skill/`（**排除 examples/**） | 目录指纹 `85d97026e53a1d217a035e029395b9b016a814bd9f775cf7dac19f02dd80870f`（逐文件 sha256 排序汇总，排除 examples 后与上游逐字节一致） | 2026-08-18 |
+
+> skill 目录的 `examples/`（828K 教学示例）不 vendor：skill 运行只读 SKILL.md 引用的
+> references/templates/scripts/agents，examples 是给人看的教学材料。skill 无本地补丁，
+> 逐字节一致；加载方式 = `SessionDriver.prepare_workspace` 把它 symlink 进课程工作区
+> `cwd/.claude/skills/`，SDK 走 `setting_sources=["project"]` + `skills=["teach-yourself-skill"]`
+> 发现并启用（官方 skills 文档路径，03 票实测背书）。
 
 ## vendor delta（本地补丁，同步上游时须重新套用）
 

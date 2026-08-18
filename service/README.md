@@ -13,7 +13,7 @@
 | 变量 | 说明 |
 |---|---|
 | `JWT_SECRET` | **必填**，与 tuanzi-server-base 共享的 HS256 签名密钥；缺失服务拒绝启动 |
-| `ANTHROPIC_API_KEY` | Agent SDK 凭证（按量计费；ticket 12 阶段尚未用到，部署前备好） |
+| `ANTHROPIC_API_KEY` | **Agent SDK 凭证**（按量计费，按 2026-02 条款合规路线）；缺失时 demo/生成会话清晰报错 |
 
 ## 本地起服务
 

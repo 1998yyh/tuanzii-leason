@@ -23,3 +23,7 @@ __pycache__/
 # 生成服务（Python venv 与测试缓存，不进仓库）
 service/.venv/
 .pytest_cache/
+
+# SDK 演示副产物（demo_session.py 的临时工作区与事件库）
+service/demo-workspace/
+service/demo-events.db
