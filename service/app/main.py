@@ -14,7 +14,16 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 
 from app.auth import TokenRejected, verify_access_token
 from app.config import get_jwt_secret
+from app.driver import DriverError, SessionDriver, build_answer_map  # noqa: F401（build_answer_map 供测试消费）
+from app.questions import QuestionBroker
 from app.store import DEFAULT_DB_PATH, EventStore
+
+# 诱导 AskUserQuestion 的测试 prompt（17 号票端到端演示，demo 路由与 demo 脚本共用）
+ASK_PROMPT = (
+    "请立即使用 AskUserQuestion 工具问我一个问题：demo 课程示例代码用深色还是浅色主题"
+    "（两个选项：深色 / 浅色）。等站长在网页上回答后，复述站长选择的主题，"
+    "然后用一句话结束。不要做其他任何事。"
+)
 
 # 过程页等静态壳的存放处（页面壳公开、数据全走 JWT API）
 PAGES_DIR = Path(__file__).resolve().parent / "pages"
@@ -46,6 +55,7 @@ def create_app(store: EventStore | None = None) -> FastAPI:
         store = EventStore(Path(DEFAULT_DB_PATH))
     app = FastAPI(title="团子课堂生成服务", version="0.1.0")
     app.state.store = store
+    app.state.broker = QuestionBroker(store)
 
     @app.get("/health")
     def health() -> dict:
@@ -86,6 +96,76 @@ def create_app(store: EventStore | None = None) -> FastAPI:
             "events": events,
         }
 
+    @protected.get("/api/tasks/{task_id}/questions")
+    def task_questions(task_id: str) -> dict:
+        """任务提问列表 + 当前 open 挂起项（过程页右侧提问框的数据源）。"""
+        if store.get_task(task_id) is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        questions = store.list_questions(task_id)
+        open_q = next((q for q in questions if q["status"] == "open"), None)
+        return {"questions": questions, "open": open_q}
+
+    @protected.post("/api/tasks/{task_id}/questions/{question_id}/answer")
+    def answer_question(
+        task_id: str, question_id: int, body: dict, request: Request
+    ) -> dict:
+        """站长答题：落库 + 唤醒挂起的 can_use_tool 回调（updated_input 注入恢复）。"""
+        if store.get_task(task_id) is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        exists = any(
+            q["id"] == question_id for q in store.list_questions(task_id)
+        )
+        if not exists:
+            raise HTTPException(status_code=404, detail="提问不存在")
+        broker: QuestionBroker = request.app.state.broker
+        answers = body.get("answers")
+        if not isinstance(answers, list):
+            raise HTTPException(status_code=422, detail="answers 必须是数组")
+        if not broker.submit_answer(task_id, question_id, answers):
+            raise HTTPException(status_code=409, detail="提问已被回答")
+        return {"status": "answered", "question_id": question_id}
+
+    @protected.post("/api/demo/ask-session")
+    async def demo_ask_session(request: Request) -> dict:
+        """演示/联调：起一个必触发 AskUserQuestion 的测试会话（17 号票 e2e）。
+
+        后台任务跑 SDK 会话，挂起等答题（POST answer 唤醒），SSE 全程可观测。
+        凭证：环境 ANTHROPIC_API_KEY；兼容端点场景配 DEMO_BASE_URL + DEMO_MODEL。
+        同一任务未到终态时拒绝重复起（事件/提问会串台）。
+        """
+        import os
+
+        task_id = "demo-ask"
+        existing = store.get_task(task_id)
+        if existing and existing.get("status") not in TERMINAL_STATUSES:
+            raise HTTPException(status_code=409, detail="demo 会话仍在进行，先答完或等终态")
+        driver = SessionDriver(
+            store=store,
+            broker=request.app.state.broker,
+            base_url=os.environ.get("DEMO_BASE_URL") or None,
+            model=os.environ.get("DEMO_MODEL") or None,
+        )
+        workspace = driver.prepare_workspace(Path("demo-workspace"))
+        store.create_task(task_id, slug="demo-ask")
+        store.update_task(task_id, status="running")
+
+        async def run() -> None:
+            try:
+                await driver.run_session(
+                    task_id,
+                    ASK_PROMPT,
+                    cwd=workspace,
+                    max_turns=16,
+                    max_budget_usd=0.5,
+                )
+            except Exception:
+                # 任何失败都落终态，否则 SSE 对该任务永不关流
+                store.update_task(task_id, status="failed")
+
+        # 持引用防 GC 回收后台任务
+        request.app.state.demo_task = asyncio.create_task(run())
+        return {"task_id": task_id}
+
     @protected.get("/api/tasks/{task_id}/events/stream")
     async def task_events_stream(task_id: str) -> StreamingResponse:
         """SSE 实时流：先推全部历史，再轮询增量；任务转终态后推 end 关流。"""
@@ -95,8 +175,10 @@ def create_app(store: EventStore | None = None) -> FastAPI:
         async def pump():
             last_seq = 0
             while True:
+                pushed = False
                 for e in store.query_events(task_id, after_seq=last_seq):
                     last_seq = e.seq
+                    pushed = True
                     message = json.dumps(
                         {"seq": e.seq, "kind": e.kind.value, "payload": e.payload},
                         ensure_ascii=False,
@@ -108,6 +190,10 @@ def create_app(store: EventStore | None = None) -> FastAPI:
                     status = task["status"]
                     yield f'event: end\ndata: {{"status": "{status}"}}\n\n'
                     return
+                if not pushed:
+                    # SSE 注释帧心跳：挂起等答题可能长时间无事件，
+                    # 公网 Nginx 反代 proxy_read_timeout 静默超时会掐流
+                    yield ": ping\n\n"
                 await asyncio.sleep(SSE_POLL_SECONDS)
 
         return StreamingResponse(pump(), media_type="text/event-stream")

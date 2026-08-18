@@ -14,6 +14,7 @@
 |---|---|
 | `JWT_SECRET` | **必填**，与 tuanzi-server-base 共享的 HS256 签名密钥；缺失服务拒绝启动 |
 | `ANTHROPIC_API_KEY` | **Agent SDK 凭证**（按量计费，按 2026-02 条款合规路线）；缺失时 demo/生成会话清晰报错 |
+| `DEMO_BASE_URL` / `DEMO_MODEL` | 可选，兼容端点演示场景（如 `https://api.deepseek.com/anthropic` + `deepseek-chat`）；不设则直连 Anthropic |
 
 ## 本地起服务
 
@@ -45,7 +46,10 @@ cd service && node --test vendor/validate-course.test.mjs
 | `GET /process/{task_id}` | 壳公开（数据全在 API 护门后） | 实时过程页（B 单流时间线 + C 章节泳道混搭） |
 | `GET /api/me` | Bearer access token | 回显 sub，兼作鉴权链路自检 |
 | `GET /api/tasks/{id}/events` | Bearer access token | 回放 JSON：任务状态 + 按 seq 保序全量事件 |
-| `GET /api/tasks/{id}/events/stream` | Bearer access token | SSE 实时流：历史 → 增量 → 任务终态推 `end` 关流 |
+| `GET /api/tasks/{id}/events/stream` | Bearer access token | SSE 实时流：历史 → 增量 → 终态推 `end` 关流（空闲发 `: ping` 心跳保活） |
+| `GET /api/tasks/{id}/questions` | Bearer access token | 提问列表 + 当前 open 挂起项 |
+| `POST /api/tasks/{id}/questions/{qid}/answer` | Bearer access token | 站长答题：唤醒挂起的会话（updated_input 注入恢复） |
+| `POST /api/demo/ask-session` | Bearer access token | 演示：起必触发提问的测试会话（重复起 409） |
 
 > 新端点一律注册到 `app/main.py` 的 `protected` 路由器（默认带 JWT 依赖）；
 > 开公开端点必须站长明确同意，不要直接挂到 app 上。

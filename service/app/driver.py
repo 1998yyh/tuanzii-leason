@@ -23,15 +23,32 @@ from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
     ClaudeSDKClient,
+    PermissionResultAllow,
     ResultMessage,
     StreamEvent,
     SystemMessage,
+    ToolPermissionContext,
 )
 
-from app.events import classify_message, classify_stream_event
+from app.events import EventKind, GenEvent, classify_message, classify_stream_event
+from app.questions import QuestionBroker
 from app.store import EventStore
 
 SKILL_NAME = "teach-yourself-skill"
+ASK_TOOL_NAME = "AskUserQuestion"
+
+
+def build_answer_map(questions: list, answer_list: list) -> dict:
+    """站长按题序提交的答案数组 → 官方注入形状的 {问题文本: 答案} 映射。
+
+    answers 短于 questions 时缺答补空串（不静默丢题）；多选答案保持原样（数组）。
+    """
+    padded = list(answer_list) + [""] * max(0, len(questions) - len(answer_list))
+    answer_map: dict = {}
+    for q, ans in zip(questions, padded):
+        key = q.get("question") if isinstance(q, dict) else str(q)
+        answer_map[key] = ans if ans is not None else ""
+    return answer_map
 VENDOR_SKILLS = Path(__file__).resolve().parent.parent / "vendor" / "skills"
 
 # 预算与超时双保险默认值（单课 $15-40 / 4-8h，默认值上浮兜底）
@@ -82,17 +99,20 @@ class SessionDriver:
         vendor_skills: Path = VENDOR_SKILLS,
         base_url: str | None = None,
         model: str | None = None,
+        broker: QuestionBroker | None = None,
     ):
         """base_url / model 显式注入（不从环境偷读——宿主进程可能带着别的
         中转配置，环境里的 ANTHROPIC_* 值分不清是用户设的还是泄漏的）。
 
         - 都不设：直连 Anthropic 用默认模型（spec 正路）
         - 设 base_url：切兼容端点（如 DeepSeek 官方 Anthropic 兼容层），须配 model
+        - broker：中途提问的挂起/恢复信号台（默认与 store 配套自建）
         """
         self._store = store
         self._vendor_skills = vendor_skills
         self._base_url = base_url
         self._model = model
+        self._broker = broker or QuestionBroker(store)
 
     # ---- 凭证 ----
 
@@ -131,8 +151,13 @@ class SessionDriver:
         max_turns: int | None = None,
         max_budget_usd: float | None = None,
         resume_session_id: str | None = None,
+        can_use_tool: object | None = None,
     ) -> ClaudeAgentOptions:
-        """组装会话 options；凭证缺失直接 DriverError。"""
+        """组装会话 options；凭证缺失直接 DriverError。
+
+        can_use_tool 由 run_session 注入（AskUserQuestion 挂起回调）；单独组装
+        options（测试）时不带。
+        """
         api_key = self._require_api_key()
         env = {"ANTHROPIC_API_KEY": api_key}
         # 顶掉宿主泄漏的干扰键（见 POLLUTED_ENV_KEYS 说明）；空串 CLI 视为未设
@@ -159,7 +184,45 @@ class SessionDriver:
             resume=resume_session_id,
             model=self._model,
             env=env,
+            can_use_tool=can_use_tool,  # type: ignore[arg-type]
         )
+
+    # ---- 中途提问：挂起与注入 ----
+
+    def _make_permission_handler(self, task_id: str):
+        """can_use_tool 回调：AskUserQuestion 落库挂起等答题，其余工具放行。"""
+
+        async def handler(
+            tool_name: str,
+            tool_input: dict,
+            context: ToolPermissionContext,
+        ) -> PermissionResultAllow:
+            if tool_name != ASK_TOOL_NAME:
+                # 自用服务：生成流程的常规工具直接放行（权限收紧属后续票）
+                return PermissionResultAllow()
+            questions = tool_input.get("questions") or []
+            qid = self._store.create_question(
+                task_id,
+                tool_use_id=context.tool_use_id or "",
+                payload=questions,
+            )
+            # 提问进时间线（过程页右侧提问框据 questions API 渲染表单）
+            self._store.append_events(
+                task_id,
+                [GenEvent(EventKind.ASK, {"qid": qid, "questions": questions})],
+            )
+            # 无限期挂起：进程健康、事件流不断，等站长答题唤醒
+            await self._broker.wait_for_answer(qid)
+            answer_list = self._broker.take_answers(qid)
+            # 官方注入形状（user-input 文档）：questions 原样回传 + answers 映射
+            return PermissionResultAllow(
+                updated_input={
+                    "questions": questions,
+                    "answers": build_answer_map(questions, answer_list),
+                }
+            )
+
+        return handler
 
     # ---- 事件泵 ----
 
@@ -183,6 +246,7 @@ class SessionDriver:
             max_turns=max_turns,
             max_budget_usd=max_budget_usd,
             resume_session_id=resume_session_id,
+            can_use_tool=self._make_permission_handler(task_id),
         )
         num_events = 0
         try:

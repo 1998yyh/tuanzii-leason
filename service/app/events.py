@@ -21,12 +21,13 @@ from claude_agent_sdk import (
 
 
 class EventKind(str, Enum):
-    """事件四类（实时过程页的过滤维度）。"""
+    """事件类型：四类过程信号（过滤维度）+ 中途提问（独立交互，17 号票）。"""
 
     THINKING = "thinking"  # 思考摘要
     TOOL = "tool"          # 工具调用（含入参增量）
     QUALITY = "quality"    # 质检跑分（validate 管线产出）
     TEXT = "text"          # 正文增量
+    ASK = "ask"            # 中途提问（can_use_tool 挂起时发出；答题后恢复）
 
 
 @dataclass(frozen=True)

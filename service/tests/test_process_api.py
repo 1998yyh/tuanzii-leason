@@ -75,6 +75,47 @@ def test_events_404_for_missing_task(client: TestClient):
     assert client.get("/api/tasks/ghost/events/stream", headers=AUTH).status_code == 404
 
 
+def test_questions_flow(client: TestClient, store: EventStore):
+    """提问 API：列表/答题全在护门后；答题流转状态，重复答 409。"""
+    store.create_task("t1", slug="demo")
+    qid = store.create_question(
+        "t1",
+        tool_use_id="tu-1",
+        payload=[{"question": "主题深浅？", "options": ["深色", "浅色"], "allow_free": False}],
+    )
+    # 401 护门
+    assert client.get("/api/tasks/t1/questions").status_code == 401
+    # 列表带 open 标记
+    body = client.get("/api/tasks/t1/questions", headers=AUTH).json()
+    assert body["open"]["id"] == qid
+    # 答题 → answered
+    resp = client.post(
+        f"/api/tasks/t1/questions/{qid}/answer", headers=AUTH, json={"answers": ["深色"]}
+    )
+    assert resp.status_code == 200
+    body = client.get("/api/tasks/t1/questions", headers=AUTH).json()
+    assert body["open"] is None
+    assert body["questions"][-1]["answer"] == ["深色"]
+    # 重复答题 → 409
+    assert (
+        client.post(
+            f"/api/tasks/t1/questions/{qid}/answer", headers=AUTH, json={"answers": ["浅色"]}
+        ).status_code
+        == 409
+    )
+
+
+def test_answer_missing_question_404(client: TestClient, store: EventStore):
+    """答题目标不存在：404。"""
+    store.create_task("t1", slug="demo")
+    assert (
+        client.post(
+            "/api/tasks/t1/questions/999/answer", headers=AUTH, json={"answers": []}
+        ).status_code
+        == 404
+    )
+
+
 def test_stream_requires_token(client: TestClient):
     assert client.get("/api/tasks/t1/events/stream").status_code == 401
 

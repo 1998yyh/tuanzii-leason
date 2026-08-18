@@ -31,6 +31,16 @@ CREATE TABLE IF NOT EXISTS events (
     created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_events_task ON events(task_id, id);
+CREATE TABLE IF NOT EXISTS questions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id     TEXT NOT NULL,
+    tool_use_id TEXT NOT NULL,
+    payload     TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'open',
+    answer      TEXT,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
 """
 
 # 服务默认状态库路径（相对服务工作目录 service/；测试/演示显式注入 tmp 库）
@@ -108,3 +118,53 @@ class EventStore:
             "SELECT * FROM tasks WHERE id = ?", (task_id,)
         ).fetchone()
         return dict(row) if row else None
+
+    # ---- 中途提问（can_use_tool 挂起 → 答题注入恢复） ----
+
+    def create_question(
+        self, task_id: str, *, tool_use_id: str, payload: list[dict]
+    ) -> int:
+        """落一条 open 提问（题面/选项/自由文本标记），返回提问 id。"""
+        with self._conn:
+            cur = self._conn.execute(
+                "INSERT INTO questions (task_id, tool_use_id, payload) VALUES (?, ?, ?)",
+                (task_id, tool_use_id, json.dumps(payload, ensure_ascii=False)),
+            )
+            return int(cur.lastrowid)
+
+    def open_question(self, task_id: str) -> dict[str, Any] | None:
+        """任务当前 open 的提问（挂起中那一条；无则 None）。"""
+        row = self._conn.execute(
+            "SELECT * FROM questions WHERE task_id = ? AND status = 'open' "
+            "ORDER BY id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        return self._question_row(row)
+
+    def list_questions(self, task_id: str) -> list[dict[str, Any]]:
+        """任务全部提问（含已答，过程页回放用）。"""
+        rows = self._conn.execute(
+            "SELECT * FROM questions WHERE task_id = ? ORDER BY id", (task_id,)
+        ).fetchall()
+        return [q for q in (self._question_row(r) for r in rows) if q]
+
+    def answer_question(self, question_id: int, *, answers: list) -> bool:
+        """答题：open → answered 并落答案；非 open（已答/不存在）返回 False。"""
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE questions SET status = 'answered', answer = ?, "
+                "updated_at = datetime('now') "
+                "WHERE id = ? AND status = 'open'",
+                (json.dumps(answers, ensure_ascii=False), question_id),
+            )
+            return cur.rowcount > 0
+
+    @staticmethod
+    def _question_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        q = dict(row)
+        q["payload"] = json.loads(q["payload"])
+        if q["answer"] is not None:
+            q["answer"] = json.loads(q["answer"])
+        return q

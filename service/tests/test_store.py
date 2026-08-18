@@ -68,6 +68,26 @@ def test_task_lifecycle(store: EventStore):
     assert task["session_id"] == "sess-abc"
 
 
+def test_question_lifecycle(store: EventStore):
+    """提问状态机：创建 open → 读回结构 → 答题落库转 answered；重复答题被拒。"""
+    payload = [
+        {"question": "demo 课用深色还是浅色主题？", "options": ["深色", "浅色"], "allow_free": False}
+    ]
+    qid = store.create_question("t1", tool_use_id="tu-1", payload=payload)
+    open_q = store.open_question("t1")
+    assert open_q is not None and open_q["id"] == qid
+    assert open_q["status"] == "open"
+    assert open_q["payload"] == payload
+
+    assert store.answer_question(qid, answers=["深色"]) is True
+    assert store.open_question("t1") is None  # 已答，无 open 问题
+    answered = [q for q in store.list_questions("t1") if q["id"] == qid][0]
+    assert answered["status"] == "answered"
+    assert answered["answer"] == ["深色"]
+    # 重复答题：状态机拒绝
+    assert store.answer_question(qid, answers=["浅色"]) is False
+
+
 def test_query_events_seq_and_after_seq(store: EventStore):
     """事件带库内 seq（全局自增）回传；after_seq 增量查询（SSE 轮询的消费口）。"""
     store.append_events(

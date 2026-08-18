@@ -19,6 +19,7 @@ from pathlib import Path
 
 from app.driver import DriverError, SessionDriver
 from app.events import EventKind
+from app.main import ASK_PROMPT
 from app.store import EventStore
 
 TASK_ID = "demo-1"
@@ -26,6 +27,7 @@ PROMPT = (
     "请读取 teach-yourself-skill 的 SKILL.md，然后用一句话汇报你已就绪、"
     "说清这个 skill 的用途。不要开始生成任何课程内容。"
 )
+# --ask：诱导一次 AskUserQuestion（17 号票挂起/注入演示，prompt 与服务 demo 路由同源）
 
 
 async def main() -> int:
@@ -48,7 +50,7 @@ async def main() -> int:
     try:
         summary = await driver.run_session(
             TASK_ID,
-            PROMPT,
+            ASK_PROMPT if "--ask" in sys.argv else PROMPT,
             cwd=workspace,
             max_turns=16,       # 演示收紧预算（默认 600 是给整课生成的）
             max_budget_usd=0.5,

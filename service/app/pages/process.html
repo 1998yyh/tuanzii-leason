@@ -74,6 +74,15 @@ code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.86
 .mini{font-size:12px;color:var(--muted);}
 #statusbar{display:flex;gap:10px;align-items:center;margin-top:6px;}
 .empty{padding:26px 10px;text-align:center;color:var(--muted);}
+/* 提问面板（ask-panel） */
+.askq{margin-bottom:12px;}
+.askq .q{font-size:13.5px;margin-bottom:8px;}
+.askq .opts{display:flex;gap:6px;flex-wrap:wrap;}
+.askopt{background:var(--surface-raised);border:1px solid var(--line);color:var(--ink);padding:7px 13px;border-radius:10px;font-size:13px;}
+.askopt:hover{border-color:var(--accent);}
+.askopt.sel{background:var(--accent);border-color:var(--accent);color:#000;font-weight:600;}
+.askfree{margin-top:8px;background:var(--surface-raised);border:1px solid var(--line);color:var(--ink);border-radius:10px;padding:8px 10px;font-family:inherit;font-size:13px;width:100%;}
+.asksubmit{margin-top:10px;background:var(--accent);border:none;color:#000;font-weight:600;border-radius:10px;padding:8px 14px;font-size:13px;width:100%;}
 @media(max-width:860px){.vB{grid-template-columns:1fr;}}
 </style>
 </head>
@@ -110,7 +119,7 @@ code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.86
       </div>
       <div class="aside">
         <div class="panel"><h4>当前批次质检</h4><div id="qc-panel"><div class="mini">未到</div></div></div>
-        <div class="panel"><h4>统计</h4><div id="stats" class="mini">—</div></div>
+        <div class="panel" id="ask-panel-wrap"><h4>待你回答</h4><div id="ask-panel" class="mini">暂无——agent 缺信息时会在这里挂起提问。</div></div>
       </div>
     </div>
     <div id="statusbar"><span class="mini" id="status-text">…</span></div>
@@ -125,6 +134,7 @@ const KIND_META = {
   tool:{icon:"🔧", cls:"tool-tx", label:"工具"},
   quality:{icon:"✔", cls:"qc-tx", label:"质检"},
   text:{icon:"📝", cls:"text-tx", label:"正文"},
+  ask:{icon:"❓", cls:"", label:"提问"},
 };
 const taskId = location.pathname.split("/").filter(Boolean).pop() || "demo-1";
 let token = localStorage.getItem("tuanzii_token") || "";
@@ -223,11 +233,74 @@ function acceptEvent(e){
   }
   flushLive();
   events.push(e);
+  if(e.kind === "ask") needAskRefresh = true;   // 新提问到达 → 拉表单
 }
 function flushLive(){ if(liveEl){ events.push({seq: 0, kind: liveEl.kind, payload: {text: liveEl.text, _live: true}}); liveEl = null; } }
 
 /* ───────── 渲染 ───────── */
-function render(){ renderLanes(); renderFeed(); renderQc(); renderStats(); }
+function render(){ renderLanes(); renderFeed(); renderQc(); renderAskIfNeeded(); }
+
+/* ───────── 提问面板（ask 事件到达/答题提交时才拉取，防每帧 fetch 风暴） ───────── */
+let needAskRefresh = true;   // 首次渲染拉一次（回放兜底）
+let askAnsweredJustNow = false;
+async function renderAskIfNeeded(){
+  if(!needAskRefresh) return;
+  needAskRefresh = false;
+  try{
+    const resp = await fetch(`/api/tasks/${taskId}/questions`, {headers: authHeaders()});
+    if(resp.status !== 200) return;
+    renderAskDom(await resp.json());
+  }catch(e){ needAskRefresh = true; /* 网络失败下轮再试 */ }
+}
+let lastAskBody = null;
+function renderAskDom(body){
+  if(body) lastAskBody = body;
+  const panel = document.getElementById("ask-panel");
+  const open = lastAskBody && lastAskBody.open;
+  if(!open){
+    panel.innerHTML = askAnsweredJustNow
+      ? '<span class="mini" style="color:var(--ok)">✔ 已回答，agent 已恢复——时间线继续滚动。</span>'
+      : '<span class="mini">暂无——agent 缺信息时会在这里挂起提问。</span>';
+    return;
+  }
+  const qs = open.payload || [];
+  panel.innerHTML = qs.map((q, i) => {
+    const opts = (q.options || []).map(o =>
+      `<button class="askopt" data-i="${i}" data-v="${esc(typeof o === "string" ? o : (o.label || ""))}">${esc(typeof o === "string" ? o : (o.label || ""))}</button>`).join(" ");
+    const free = q.allow_free || q.allowFree || !q.options || !q.options.length
+      ? `<input class="askfree" data-i="${i}" placeholder="或自由作答…">` : "";
+    return `<div class="askq"><div class="q">${esc(q.question || q)}</div><div class="opts">${opts}</div>${free}</div>`;
+  }).join("") + `<button class="asksubmit" onclick="submitAsk()">提交答案 → 恢复生成</button>`;
+  panel.querySelectorAll(".askopt").forEach(b => b.onclick = () => {
+    const i = +b.dataset.i;
+    panel.querySelectorAll(`.askopt[data-i="${i}"]`).forEach(x => x.classList.remove("sel"));
+    b.classList.add("sel");
+  });
+}
+window.submitAsk = async function(){
+  const panel = document.getElementById("ask-panel");
+  const open = lastAskBody && lastAskBody.open;
+  if(!open) return;
+  const answers = [];
+  const qs = open.payload || [];
+  for(let i = 0; i < qs.length; i++){
+    const sel = panel.querySelector(`.askopt[data-i="${i}"].sel`);
+    const free = panel.querySelector(`.askfree[data-i="${i}"]`);
+    answers.push(sel ? sel.dataset.v : (free && free.value.trim() ? free.value.trim() : null));
+  }
+  try{
+    const resp = await fetch(`/api/tasks/${taskId}/questions/${open.id}/answer`, {
+      method: "POST", headers: {...authHeaders(), "Content-Type": "application/json"},
+      body: JSON.stringify({answers}),
+    });
+    if(resp.status === 200){
+      askAnsweredJustNow = true;
+      panel.innerHTML = '<span class="mini" style="color:var(--ok)">✔ 已回答，agent 正在恢复……</span>';
+    }else{
+      panel.innerHTML = `<span class="mini" style="color:var(--warn)">提交失败（${resp.status}），刷新重试</span>`;
+    }
+  }catch(e){ panel.innerHTML = '<span class="mini" style="color:var(--warn)">网络错误</span>'; }
+};
 
 function renderLanes(){
   const byCh = new Map();
@@ -275,6 +348,10 @@ function eventRow(e){
       `${where?`<div class="meta">${where}</div>`:""}</div>`;
   }else if(e.kind === "quality"){
     body = `<div class="tx qc-tx">${esc(qcText(e.payload))}${sixDims(e.payload)}${where?`<div class="meta">${where}</div>`:""}</div>`;
+  }else if(e.kind === "ask"){
+    const qs = (e.payload && e.payload.questions) || [];
+    body = `<div class="tx"><b>中途提问（agent 挂起等待回答）</b>${qs.map(q =>
+      `<div class="meta">❓ ${esc(q.question || q)}</div>`).join("")}${where?`<div class="meta">${where}</div>`:""}</div>`;
   }else{
     const label = e.payload && e.payload._live ? "（进行中…）" : "";
     body = `<div class="tx ${meta.cls}">${esc((e.payload && e.payload.text) || "")}${label}` +
@@ -344,9 +421,9 @@ function okBadge(ph, p){
 function renderStats(){
   const count = {};
   for(const e of events) count[e.kind] = (count[e.kind] || 0) + 1;
-  document.getElementById("stats").innerHTML =
-    Object.entries(KIND_META).map(([k, m]) => `${m.icon} ${m.label} ${count[k] || 0}`).join(" · ")
-    + `<br>共 ${events.length} 条`;
+  document.getElementById("status-text").textContent =
+    Object.entries(KIND_META).map(([k, m]) => `${m.icon}${count[k] || 0}`).join(" · ")
+    + ` · 共 ${events.length} 条`;
 }
 
 /* ───────── 杂项 ───────── */
