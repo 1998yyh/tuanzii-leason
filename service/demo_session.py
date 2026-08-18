@@ -3,12 +3,17 @@
 
 产物：事件按四类落 SQLite，收尾打印各类计数与会话摘要（session_id / 花费）。
 用法：cd service && .venv/bin/python demo_session.py [db路径]
-前置：ANTHROPIC_API_KEY 环境变量（按量计费，本演示 prompt 极小，约几美分级）。
+
+前置环境变量（二选一）：
+- Anthropic 正路：ANTHROPIC_API_KEY=sk-ant-xxx（默认模型）
+- 兼容端点：再加 ANTHROPIC_BASE_URL（如 https://api.deepseek.com/anthropic）
+  + DEMO_MODEL（如 deepseek-chat）
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 from pathlib import Path
 
@@ -26,7 +31,14 @@ PROMPT = (
 async def main() -> int:
     db_path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("demo-events.db")
     store = EventStore(db_path)
-    driver = SessionDriver(store=store)
+    driver = SessionDriver(
+        store=store,
+        # 兼容端点场景显式注入（不从环境偷读——宿主可能带着别的中转配置）：
+        # DEMO_BASE_URL 如 https://api.deepseek.com/anthropic；DEMO_MODEL 如 deepseek-chat。
+        # 两者都不设则直连 Anthropic 用默认模型（spec 正路）。
+        base_url=os.environ.get("DEMO_BASE_URL") or None,
+        model=os.environ.get("DEMO_MODEL") or None,
+    )
 
     # 工作区布线 + 任务建档（skill symlink 进 cwd/.claude/skills/）
     workspace = driver.prepare_workspace(Path("demo-workspace"))
@@ -38,7 +50,7 @@ async def main() -> int:
             TASK_ID,
             PROMPT,
             cwd=workspace,
-            max_turns=8,        # 演示收紧预算（默认 600 是给整课生成的）
+            max_turns=16,       # 演示收紧预算（默认 600 是给整课生成的）
             max_budget_usd=0.5,
         )
     except DriverError as e:

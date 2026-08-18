@@ -40,6 +40,23 @@ DEFAULT_MAX_BUDGET_USD = 60.0
 # 整会话墙钟超时：spec 8-12h 档取中位
 SESSION_TIMEOUT_SECONDS = 10 * 3600
 
+# 宿主进程环境里可能泄漏的干扰键：SDK 子进程会继承整个 os.environ，
+# 而宿主 Claude Code 把自己 settings.json 的 env 段（中转 AUTH_TOKEN/BASE_URL/
+# 模型映射等）注入了进程环境——CLI 的凭证优先级 AUTH_TOKEN > API_KEY，
+# 不顶空的话本会话凭证会被宿主配置顶掉。CLI 对空串视为未设置。
+POLLUTED_ENV_KEYS = (
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    "ANTHROPIC_REASONING_MODEL",
+    "ANTHROPIC_DEFAULT_CLAUDE_MODEL",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+)
+
 
 class DriverError(Exception):
     """会话驱动失败（凭证缺失 / skill 未加载 / 超时 / SDK 异常）；不崩服务进程。"""
@@ -58,9 +75,24 @@ class SessionSummary:
 class SessionDriver:
     """驱动带 teach-yourself-skill 的 SDK 会话，产物统一落事件库。"""
 
-    def __init__(self, *, store: EventStore, vendor_skills: Path = VENDOR_SKILLS):
+    def __init__(
+        self,
+        *,
+        store: EventStore,
+        vendor_skills: Path = VENDOR_SKILLS,
+        base_url: str | None = None,
+        model: str | None = None,
+    ):
+        """base_url / model 显式注入（不从环境偷读——宿主进程可能带着别的
+        中转配置，环境里的 ANTHROPIC_* 值分不清是用户设的还是泄漏的）。
+
+        - 都不设：直连 Anthropic 用默认模型（spec 正路）
+        - 设 base_url：切兼容端点（如 DeepSeek 官方 Anthropic 兼容层），须配 model
+        """
         self._store = store
         self._vendor_skills = vendor_skills
+        self._base_url = base_url
+        self._model = model
 
     # ---- 凭证 ----
 
@@ -80,12 +112,14 @@ class SessionDriver:
         """建工作区并布线 skill：vendored skill symlink 进 cwd/.claude/skills/。
 
         幂等：已布线的工作区重复调用无副作用。每门课一个 cwd，skill 布线天然隔离。
+        同时建 CLI 隔离配置目录 .claude-config（见 build_options 的隔离说明）。
         """
         skills_dir = workspace / ".claude" / "skills"
         skills_dir.mkdir(parents=True, exist_ok=True)
         link = skills_dir / SKILL_NAME
         if not link.exists():
             link.symlink_to(self._vendor_skills / SKILL_NAME, target_is_directory=True)
+        (workspace / ".claude-config").mkdir(exist_ok=True)
         return workspace
 
     # ---- options 组装 ----
@@ -100,6 +134,15 @@ class SessionDriver:
     ) -> ClaudeAgentOptions:
         """组装会话 options；凭证缺失直接 DriverError。"""
         api_key = self._require_api_key()
+        env = {"ANTHROPIC_API_KEY": api_key}
+        # 顶掉宿主泄漏的干扰键（见 POLLUTED_ENV_KEYS 说明）；空串 CLI 视为未设
+        for key in POLLUTED_ENV_KEYS:
+            env.setdefault(key, "")
+        # 本会话显式指定的路由/模型最后落笔，覆盖上面的顶空值
+        if self._base_url:
+            env["ANTHROPIC_BASE_URL"] = self._base_url
+        # CLI 配置目录隔离：宿主 ~/.claude 下的配置（含 env 段中转配置）不进会话
+        env["CLAUDE_CONFIG_DIR"] = str(Path(cwd) / ".claude-config")
         return ClaudeAgentOptions(
             cwd=str(cwd),
             # skill：project 源发现 cwd/.claude/skills/，按名精确启用（通配符会在
@@ -114,7 +157,8 @@ class SessionDriver:
             max_turns=max_turns or DEFAULT_MAX_TURNS,
             max_budget_usd=max_budget_usd or DEFAULT_MAX_BUDGET_USD,
             resume=resume_session_id,
-            env={"ANTHROPIC_API_KEY": api_key},
+            model=self._model,
+            env=env,
         )
 
     # ---- 事件泵 ----

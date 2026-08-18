@@ -41,6 +41,9 @@ def test_build_options_shape(
     # skill 加载：cwd 的 .claude/skills/ 走 project 源发现，按名精确启用
     assert opts.setting_sources == ["project"]
     assert opts.skills == [SKILL_NAME]
+    # 配置目录与宿主 Claude Code 隔离：宿主 settings.json 的 env 段
+    # （AUTH_TOKEN/BASE_URL 等中转配置）不得泄漏进会话子进程
+    assert opts.env.get("CLAUDE_CONFIG_DIR") == str(tmp_path / ".claude-config")
     # 流式增量与思考摘要（Opus 4.7+ 默认只给签名，不配拿不到思考文本）
     assert opts.include_partial_messages is True
     assert opts.thinking == {"type": "adaptive", "display": "summarized"}
@@ -62,11 +65,46 @@ def test_build_options_budget_defaults(
     assert opts.max_budget_usd is not None and opts.max_budget_usd > 0
 
 
+def test_build_options_base_url_and_model_passthrough(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """兼容端点/模型显式注入构造函数：BASE_URL 进 env、model 进 options
+    （DeepSeek 官方 Anthropic 兼容层场景）。"""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ds-key")
+    driver = SessionDriver(
+        store=EventStore(tmp_path / "s1.db"),
+        base_url="https://api.deepseek.com/anthropic",
+        model="deepseek-chat",
+    )
+    opts = driver.build_options(cwd=tmp_path)
+    assert opts.env.get("ANTHROPIC_BASE_URL") == "https://api.deepseek.com/anthropic"
+    assert opts.model == "deepseek-chat"
+
+
+def test_build_options_shields_host_env_pollution(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, driver: SessionDriver
+):
+    """宿主环境隔离：宿主进程泄漏的中转配置（AUTH_TOKEN/模型映射等）必须被
+    顶空——CLI 凭证优先级 AUTH_TOKEN > API_KEY，不顶空本会话凭证会被顶掉。"""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-mine")
+    # 模拟宿主 Claude Code 泄漏的中转配置
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "host-leaked-token")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://host-leaked.example")
+    monkeypatch.setenv("ANTHROPIC_DEFAULT_OPUS_MODEL", "glm-5.3")
+    opts = driver.build_options(cwd=tmp_path)
+    assert opts.env["ANTHROPIC_AUTH_TOKEN"] == ""
+    assert opts.env["ANTHROPIC_BASE_URL"] == ""  # 未显式注入 base_url 时顶空
+    assert opts.env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == ""
+    assert opts.env["ANTHROPIC_API_KEY"] == "sk-mine"  # 本会话凭证不受影响
+    assert opts.model is None
+
+
 def test_prepare_workspace_links_vendored_skill(tmp_path: Path, driver: SessionDriver):
-    """工作区布线：vendored skill symlink 进 cwd/.claude/skills/，幂等可重跑。"""
+    """工作区布线：vendored skill symlink 进 cwd/.claude/skills/ + 隔离配置目录，幂等可重跑。"""
     ws = driver.prepare_workspace(tmp_path / "ws")
     skill_md = ws / ".claude" / "skills" / SKILL_NAME / "SKILL.md"
     assert skill_md.is_file(), "skill 必须经 symlink 可读到（SDK project 源发现前提）"
+    assert (ws / ".claude-config").is_dir(), "CLI 配置隔离目录必须就位"
     # 幂等：重复布线不炸
     ws2 = driver.prepare_workspace(tmp_path / "ws")
     assert (ws2 / ".claude" / "skills" / SKILL_NAME / "SKILL.md").is_file()
