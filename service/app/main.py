@@ -111,6 +111,43 @@ def create_app(store: EventStore | None = None) -> FastAPI:
         """服务首页：开课入口 + 任务列表（壳公开，数据走 JWT API）。"""
         return HTMLResponse((PAGES_DIR / "home.html").read_text(encoding="utf-8"))
 
+    # ---- 生成课预览（发布前的创作者视角；发布后的访客归宿是门户 9000） ----
+
+    PREVIEW_MIME = {
+        ".html": "text/html",
+        ".css": "text/css",
+        ".js": "text/javascript",
+        ".json": "application/json",
+    }
+
+    @app.get("/preview/{task_id}/{file_path:path}")
+    def preview_file(task_id: str, file_path: str):
+        """serve 工作区里渲染好的课程文件（学生可见面白名单）。
+
+        渲染产物（lessons/*.html）引用 ../assets/ 相对路径，浏览器规范化后
+        命中本路由的 assets 分支，样式与交互完整。内部文档（workspace/、
+        MISSION 等）不在白名单，预览只见学生可见面——与 build.py 净化语义一致。
+        """
+        from fastapi import Response
+
+        task = store.get_task(task_id)
+        if task is None or not task.get("workspace"):
+            raise HTTPException(status_code=404, detail="任务不存在")
+        rel = Path(file_path or "index.html")
+        if rel.is_absolute() or ".." in rel.parts:
+            raise HTTPException(status_code=404, detail="Not Found")
+        # 白名单：课程首页 / lessons / reference / assets
+        allowed = rel.name == "index.html" or (
+            len(rel.parts) > 1 and rel.parts[0] in ("lessons", "reference", "assets")
+        )
+        if not allowed:
+            raise HTTPException(status_code=404, detail="预览只开放学生可见面")
+        f = Path(task["workspace"]) / rel
+        if not f.is_file():
+            raise HTTPException(status_code=404, detail="Not Found")
+        media = PREVIEW_MIME.get(f.suffix, "application/octet-stream")
+        return Response(f.read_bytes(), media_type=media)
+
     # ---- 登录（账号密码走 tuanzi-server-base；本地开发可开直通道） ----
 
     @app.post("/api/auth/login")

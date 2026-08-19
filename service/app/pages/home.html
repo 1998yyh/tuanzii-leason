@@ -134,9 +134,9 @@ const STATUS_META = {
   locked:        ["已锁定", "g-deferred", ["process"]],
   generating:    ["生成中", "g-running", ["process"]],
   deferred:      ["等站长验收/答题", "g-deferred", ["process", "review"]],
-  generated:     ["已生成·待过闸门", "g-done", ["gate"]],
-  gated:         ["闸门已放行·可发布", "g-done", ["gate"]],
-  published:     ["已发布上线", "g-done", ["process"]],
+  generated:     ["已生成·待过闸门", "g-done", ["gate", "preview"]],
+  gated:         ["闸门已放行·可发布", "g-done", ["gate", "preview"]],
+  published:     ["已发布上线", "g-done", ["process", "preview"]],
   needs_human:   ["转人工介入", "g-bad", ["process"]],
   failed:        ["失败", "g-bad", ["process"]],
   running:       ["会话进行中", "g-running", ["process"]],
@@ -162,7 +162,11 @@ function render(tasks){
   box.innerHTML = tasks.slice().reverse().map(t => {
     const [label, cls, links] = STATUS_META[t.status] || [t.status, "", ["process"]];
     const NAMES = {process: "过程页", review: "批次验收", gate: "发布闸门"};
-    const linkHtml = links.map(l => `<a href="/${l}/${esc(t.id)}">${NAMES[l]} →</a>`).join("");
+    const linkHtml = links.map(l =>
+      l === "preview"
+        ? `<a href="/preview/${esc(t.id)}/" target="_blank">👀 预览课程 →</a>`
+        : `<a href="/${l}/${esc(t.id)}">${NAMES[l]} →</a>`
+    ).join("");
     return `<div class="task">
       <span class="id">${esc(t.id)}</span>
       <span class="badge ${cls}">${esc(label)}</span>
