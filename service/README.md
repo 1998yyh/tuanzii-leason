@@ -71,6 +71,20 @@ cd service && node --test vendor/validate-course.test.mjs
 > 事件 payload 约定：`ch`（章号）与 `phase`（六阶段之一）是过程页泳道的消费字段，
 > 生成侧（20/21 号票）写入事件时带上。
 
+## 生产部署（24 号票）
+
+```bash
+# CVM 上一次性装机（装 Nginx/站点/防火墙/venv/systemd 全自动）
+bash service/deploy/bootstrap.sh
+# 填 /etc/tuanzii-gen.env（ANTHROPIC_API_KEY + JWT_SECRET），然后
+systemctl start tuanzii-gen   # 日志：journalctl -u tuanzii-gen -f
+```
+
+- 服务只绑 `127.0.0.1:9100`（代码不变量），公网走 Nginx 反代 `:9200`（SSE 关缓冲+长超时）
+- 发布目标必须显式配置（防本地误发真 push 到 origin）：`/etc/tuanzii-gen.env` 追加
+  `SERVICE_WEB_ROOT=/var/www/tuanzii` 与 `SERVICE_GIT_REMOTE=origin`（未配置时发布 API 409 报错）
+- deploy.sh 已退休：装机归 bootstrap、发课走服务发布口（见仓库根 README 部署章节）
+
 ## 已知限制（兼容端点场景）
 
 - **挂起中崩溃的 resume**：崩溃发生在 AskUserQuestion 挂起中途时，会话历史里有

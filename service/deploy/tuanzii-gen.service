@@ -1,0 +1,20 @@
+# 团子课堂 · 生成服务 systemd unit（由 bootstrap.sh 替换 __SERVICE_DIR__ 后安装）
+# 密钥走 EnvironmentFile（不进仓库不进 unit）；日志进 journald（journalctl -u tuanzii-gen）；
+# 崩溃 3 秒重拉、开机自启。
+
+[Unit]
+Description=团子课堂生成服务（创作者侧后端，驱动 teach-yourself-skill）
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=__SERVICE_DIR__
+EnvironmentFile=/etc/tuanzii-gen.env
+ExecStart=__SERVICE_DIR__/.venv/bin/python -m app
+# 只绑 127.0.0.1（代码写死安全不变量），公网走 Nginx 反代——API key/发布权限永不出网
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

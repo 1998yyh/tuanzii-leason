@@ -16,27 +16,38 @@ python3 -m http.server 8000
 
 部署时只上传 `dist/` 到腾讯云（或其他静态托管）。
 
-## 一键部署（腾讯云 CVM · OpenCloudOS 9）
+## 部署（腾讯云 CVM · OpenCloudOS 9 · CVM 单一发布口）
 
-面向空机：自动构建、装 Nginx、放行本机防火墙、rsync 同步。站点监听 **9000** 端口（不占 80）。
+> **deploy.sh 已退休**（2026-08）：跨机 rsync 推送被「CVM 单一发布口」取代——
+> web 根 `/var/www/tuanzii` 只有 CVM 上一个写入者（生成服务），git 是两机对账底座。
+
+### 首次装机（一次性，在 CVM 上跑）
 
 ```bash
-# 0. 密码部署需本机安装 sshpass（只需一次）
-brew install hudochenkov/sshpass/sshpass
+# 1. CVM 上 clone 仓库（可部署位置，如 /opt）
+git clone https://github.com/1998yyh/tuanzii-leason.git && cd tuanzii-leason
 
-# 1. 复制并填写服务器信息
-cp deploy.env.example deploy.env
-# 编辑 deploy.env：DEPLOY_HOST / DEPLOY_USER / DEPLOY_PASSWORD=你的服务器密码
+# 2. 一次性装机：装 Nginx、注释默认 80 server、装门户/反代站点、
+#    放行 firewalld·SELinux、建服务 venv、装 systemd unit（都会自动完成）
+bash service/deploy/bootstrap.sh
 
-# 2. 一键部署（在本地跑，不要在服务器上跑）
-chmod +x deploy.sh
-./deploy.sh
-# 访问 http://<公网IP>:9000/
+# 3. 填密钥（骨架已生成）：ANTHROPIC_API_KEY + JWT_SECRET（与 tuanzi-server-base 共享）
+vim /etc/tuanzii-gen.env && chmod 600 /etc/tuanzii-gen.env
+
+# 4. 起服务
+systemctl start tuanzii-gen
+# 门户 http://<公网IP>:9000/ ；生成服务 http://<公网IP>:9200/ （Nginx 反代 127.0.0.1:9100）
 ```
 
-**注意：** 腾讯云控制台 → 安全组需手动放行入站 **TCP 9000**（脚本只能改机器内 firewalld，改不了云安全组）。`deploy.env` 含密码，已加入 `.gitignore`，勿提交。
+**注意：** 腾讯云控制台 → 安全组需手动放行入站 **TCP 9000 与 9200**（bootstrap 只能改机内 firewalld，改不了云安全组）。
 
-相关文件：`deploy.sh`、`deploy.env.example`、`deploy/nginx-tuanzii.conf`。
+### 日常发课与更新
+
+- **发课（生成课/手写课通用）**：网页触发服务发布原语——本地跑 `build.py` 净化 → `dist/` 同机原子切进 web 根 → 生成课自动 `git commit && push` 回 origin。零手动命令。
+- **手写课**（Mac 写作流）：Mac `git push` → CVM `git pull` → 网页点发布（无需再 push，源已在 origin）。
+- **更新服务代码**：CVM `git pull && systemctl restart tuanzii-gen`。
+
+相关文件：`service/deploy/bootstrap.sh`（一次性装机）、`service/deploy/tuanzii-gen.service`（systemd）、`service/deploy/nginx-tuanzii-gen.conf`（反代）、`deploy/nginx-tuanzii.conf`（门户静态站）。
 
 ## 目录结构
 
