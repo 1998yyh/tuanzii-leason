@@ -106,6 +106,11 @@ def create_app(store: EventStore | None = None) -> FastAPI:
         """公开健康检查：systemd / Nginx 探活用。"""
         return {"status": "ok"}
 
+    @app.get("/", response_class=HTMLResponse)
+    def home_page() -> HTMLResponse:
+        """服务首页：开课入口 + 任务列表（壳公开，数据走 JWT API）。"""
+        return HTMLResponse((PAGES_DIR / "home.html").read_text(encoding="utf-8"))
+
     @app.get("/process/{task_id}", response_class=HTMLResponse)
     def process_page(task_id: str) -> HTMLResponse:
         """实时过程页壳（公开）；所有过程数据走 JWT 保护的 API，未登录只见空壳。"""
@@ -135,6 +140,27 @@ def create_app(store: EventStore | None = None) -> FastAPI:
     def me(sub: str = Depends(require_access_token)) -> dict:
         """受保护示例端点：回显 token 的 sub，兼作鉴权链路自检。"""
         return {"sub": sub}
+
+    @protected.get("/api/tasks")
+    def list_all_tasks() -> dict:
+        """全部任务列表（首页消费；状态徽标与入口路由的前端依据）。"""
+        statuses = tuple(
+            TERMINAL_STATUSES | {"drafting", "locked", "generating", "running"}
+        )
+        seen: dict[str, dict] = {}
+        for t in store.list_tasks(statuses=statuses):
+            seen[t["id"]] = t
+        return {
+            "tasks": [
+                {
+                    "id": t["id"],
+                    "status": t["status"],
+                    "gate_mode": t.get("gate_mode"),
+                    "created_at": t.get("created_at"),
+                }
+                for t in seen.values()
+            ]
+        }
 
     @protected.get("/api/tasks/{task_id}/events")
     def task_events(task_id: str) -> dict:

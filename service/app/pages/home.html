@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>团子课堂 · 生成服务</title>
+<!-- 服务首页：开课入口 + 任务列表（按状态路由到过程页/验收页/闸门页）。 -->
+<style>
+:root{color-scheme:dark;--ink:#f7f7f8;--muted:#a3a7b0;--muted-strong:#c9cbd1;--page:#000;--surface-raised:#101014;--surface-soft:#15151b;--line:rgba(255,255,255,.11);--line-strong:rgba(126,166,255,.34);--accent:#8fb1ff;--accent-deep:#1e3a8a;--page-glow:rgba(30,58,138,.18);--ok:#7ee0a8;--warn:#f2c66b;--bad:#f28b8b;--radius:16px;--radius-lg:22px;--pill:999px;}
+*{box-sizing:border-box;}
+body{margin:0;color:var(--ink);background:radial-gradient(circle at 12% 2%,var(--page-glow),transparent 30rem),var(--page);font-family:Futura,"Avenir Next",Inter,ui-sans-serif,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;line-height:1.7;padding:20px 0 60px;-webkit-font-smoothing:antialiased;}
+.shell{max-width:860px;margin:0 auto;padding:20px 28px;}
+.topbar{display:flex;align-items:center;gap:14px;padding:12px 20px;margin-bottom:18px;background:var(--surface-raised);border:1px solid var(--line);border-radius:var(--pill);}
+.brand{display:flex;align-items:center;gap:10px;font-weight:600;}
+.brand .dot{width:26px;height:26px;border-radius:8px;display:grid;place-items:center;background:linear-gradient(135deg,var(--accent-deep),var(--accent));color:#000;font-size:13px;font-weight:700;}
+.brand small{color:var(--muted);font-weight:400;}
+#tokenbox{margin-left:auto;display:flex;gap:8px;}
+#tokenbox input{background:var(--surface-soft);border:1px solid var(--line);color:var(--ink);border-radius:10px;padding:8px 12px;font-family:inherit;font-size:13px;width:220px;}
+#tokenbox button{background:var(--accent);border:none;color:#000;font-weight:600;border-radius:10px;padding:8px 14px;font-size:13px;}
+.card{background:var(--surface-raised);border:1px solid var(--line);border-radius:var(--radius-lg);padding:24px 26px;margin-bottom:16px;}
+.card h2{margin:0 0 4px;font-size:18px;}
+.card .sub{color:var(--muted);font-size:13px;margin-bottom:14px;}
+.btn{display:inline-block;background:var(--accent);border:none;color:#000;font-weight:600;border-radius:12px;padding:11px 20px;font-size:14px;text-decoration:none;}
+.task{display:flex;align-items:center;gap:12px;flex-wrap:wrap;border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin-bottom:8px;background:var(--surface-soft);}
+.task .id{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;}
+.task .links{margin-left:auto;display:flex;gap:6px;flex-wrap:wrap;}
+.task .links a{font-size:12px;color:var(--accent);border:1px solid var(--line);border-radius:8px;padding:4px 10px;text-decoration:none;}
+.task .links a:hover{border-color:var(--line-strong);}
+.badge{display:inline-block;font-size:11px;padding:2px 10px;border-radius:var(--pill);border:1px solid var(--line);color:var(--muted-strong);}
+.badge.g-running{color:var(--accent);border-color:var(--line-strong);}
+.badge.g-deferred{color:var(--warn);border-color:rgba(242,198,107,.4);}
+.badge.g-done{color:var(--ok);border-color:rgba(126,224,168,.4);}
+.badge.g-bad{color:var(--bad);border-color:rgba(242,139,139,.4);}
+.mini{font-size:12px;color:var(--muted);}
+#empty{padding:30px;text-align:center;color:var(--muted);}
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="topbar">
+    <div class="brand"><span class="dot">团</span>生成服务 <small>填主题开课，缺的 agent 会中途问你</small></div>
+    <div id="tokenbox"><input id="token-input" type="password" placeholder="粘贴 access token"><button onclick="load()">进入</button></div>
+  </div>
+
+  <div class="card">
+    <h2>开一门新课</h2>
+    <div class="sub">表单 → agent 收敛任务定义草案 → 在线编辑锁定 → 过程页开跑（全自动 / 逐批验收二选一）。</div>
+    <a class="btn" href="/course/new">✚ 去开课 →</a>
+  </div>
+
+  <div class="card">
+    <h2>任务列表</h2>
+    <div class="sub">按状态直达：生成中看过程页；逐批模式到验收页；完成后进发布闸门。</div>
+    <div id="tasks"><div id="empty">登录后加载任务。</div></div>
+  </div>
+</div>
+<script>
+let token = localStorage.getItem("tuanzii_token") || "";
+function esc(s){ return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+
+const STATUS_META = {
+  drafting:      ["收敛任务定义中", "g-running", []],
+  session_done:  ["草案就绪·待锁定", "g-deferred", []],
+  locked:        ["已锁定", "g-deferred", ["process"]],
+  generating:    ["生成中", "g-running", ["process"]],
+  deferred:      ["等站长验收/答题", "g-deferred", ["process", "review"]],
+  generated:     ["已生成·待过闸门", "g-done", ["gate"]],
+  gated:         ["闸门已放行·可发布", "g-done", ["gate"]],
+  published:     ["已发布上线", "g-done", ["process"]],
+  needs_human:   ["转人工介入", "g-bad", ["process"]],
+  failed:        ["失败", "g-bad", ["process"]],
+  running:       ["会话进行中", "g-running", ["process"]],
+  completed:     ["完成", "g-done", ["process"]],
+};
+
+async function load(){
+  token = document.getElementById("token-input").value.trim() || token;
+  if(token) localStorage.setItem("tuanzii_token", token);
+  if(!token) return;
+  try{
+    const resp = await fetch("/api/tasks", {headers: {"Authorization": "Bearer " + token}});
+    if(resp.status !== 200){ document.getElementById("empty").textContent = "加载失败（" + resp.status + "）——token 无效？"; return; }
+    const body = await resp.json();
+    render(body.tasks);
+  }catch(e){ document.getElementById("empty").textContent = "网络错误：" + e; }
+}
+
+function render(tasks){
+  const box = document.getElementById("tasks");
+  if(!tasks.length){ box.innerHTML = '<div id="empty">还没有任务——上面去开一门课。</div>'; return; }
+  box.innerHTML = tasks.slice().reverse().map(t => {
+    const [label, cls, links] = STATUS_META[t.status] || [t.status, "", ["process"]];
+    const NAMES = {process: "过程页", review: "批次验收", gate: "发布闸门"};
+    const linkHtml = links.map(l => `<a href="/${l}/${esc(t.id)}">${NAMES[l]} →</a>`).join("");
+    return `<div class="task">
+      <span class="id">${esc(t.id)}</span>
+      <span class="badge ${cls}">${esc(label)}</span>
+      <span class="mini">${esc(t.gate_mode || "")}</span>
+      <span class="links">${linkHtml}</span>
+    </div>`;
+  }).join("");
+}
+load();
+</script>
+</body>
+</html>
