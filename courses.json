@@ -10,6 +10,16 @@
     "status": "manual-review"
   },
   {
+    "slug": "pubtest-e2e",
+    "title": "发布端到端测试课",
+    "subtitle": "e2e",
+    "description": "临时课",
+    "moduleCount": 1,
+    "lessonCount": 1,
+    "path": "courses/pubtest-e2e/index.html",
+    "status": "approved"
+  },
+  {
     "slug": "rag",
     "title": "RAG 检索增强生成 从入门到实战进阶",
     "subtitle": "从诞生背景到核心组件、检索策略与评估优化，再到个人笔记助手全栈实战",
