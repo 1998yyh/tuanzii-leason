@@ -16,7 +16,7 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from app.auth import TokenRejected, verify_access_token
 from app.config import get_jwt_secret
 from app.driver import DriverError, SessionDriver, build_answer_map  # noqa: F401（build_answer_map 供测试消费）
-from app.events import EventKind
+from app.events import EventKind, GenEvent
 from app.questions import QuestionBroker
 from app.store import DEFAULT_DB_PATH, EventStore
 from app.supervisor import hold_background, scan_and_dispatch
@@ -120,6 +120,11 @@ def create_app(store: EventStore | None = None) -> FastAPI:
     def review_page(task_id: str) -> HTMLResponse:
         """批次验收页壳（公开）；批次报告与放行/打回全走 JWT 保护的 API。"""
         return HTMLResponse((PAGES_DIR / "review.html").read_text(encoding="utf-8"))
+
+    @app.get("/gate/{task_id}", response_class=HTMLResponse)
+    def gate_page(task_id: str) -> HTMLResponse:
+        """发布闸门页壳（公开）；扫描/裁决/放行全走 JWT 保护的 API。"""
+        return HTMLResponse((PAGES_DIR / "gate.html").read_text(encoding="utf-8"))
 
     # 受保护路由器：新端点一律注册到这里（默认带 JWT 依赖）；
     # 要开公开端点必须站长明确同意（见 service/README.md），不要直接挂到 app 上。
@@ -473,6 +478,158 @@ def create_app(store: EventStore | None = None) -> FastAPI:
 
         hold_background(asyncio.create_task(run()))
         return {"status": "redoing", "checkpoint": rolled}
+
+    # ---- 发布闸门与披露扫描（22 号票） ----
+
+    GATE_DIR = "gate"
+
+    def _gate_file(task: dict, name: str) -> Path | None:
+        ws = task.get("workspace")
+        return Path(ws, GATE_DIR, name) if ws else None
+
+    def _load_gate(task: dict) -> dict:
+        f = _gate_file(task, "disclosure.json")
+        if f and f.is_file():
+            try:
+                return json.loads(f.read_text(encoding="utf-8"))
+            except ValueError:
+                pass
+        return {"findings": [], "decisions": {}}
+
+    def _save_gate(task: dict, gate: dict) -> None:
+        f = _gate_file(task, "disclosure.json")
+        if f:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(json.dumps(gate, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    @protected.post("/api/tasks/{task_id}/gate/scan")
+    async def gate_scan(task_id: str, request: Request) -> dict:
+        """两段式披露扫描：硬规则扫描（同步）+ agent 语境复核（后台）。
+
+        同时强制 course.json status=manual-review（默认人工闸门——全自动生成
+        不等于自动上架，发布决定权在站长）。
+        """
+        task = store.get_task(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        if task["status"] not in ("generated", "gated"):
+            raise HTTPException(
+                status_code=409,
+                detail=f"当前状态 {task['status']} 未到闸门（课程完成后才扫）",
+            )
+        from app.disclosure import scan_disclosure
+
+        ws = Path(task["workspace"])
+        findings = scan_disclosure(ws)
+        gate = {"findings": findings, "decisions": {}}
+        _save_gate(task, gate)
+        # 默认人工闸门：course.json 无 status 或不是 manual-review 一律改写
+        course_json = ws / "course.json"
+        if course_json.is_file():
+            try:
+                data = json.loads(course_json.read_text(encoding="utf-8"))
+                if data.get("status") != "manual-review":
+                    data["status"] = "manual-review"
+                    course_json.write_text(
+                        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+            except ValueError:
+                pass
+        # 第二段：agent 语境复核（误报剔除/漏报补充）后台跑，结论写 gate/review.md
+        review_prompt = (
+            "请复核工作区 gate/findings.json 里的披露扫描命中清单：逐条判断是否"
+    "真的是「生产过程泄漏」（误报剔除），并通读 lessons/*.html 补充脚本漏抓的"
+    "命中（黑话：内部资料/样章/rubric/质检/生成过程等；私有路径；内部文档名）。"
+    "把结论写到 gate/review.md：每条命中一段（确认/误报/新增 + 一句理由）。"
+    "只写复核文件，不要改正文。"
+        )
+        (ws / GATE_DIR).mkdir(parents=True, exist_ok=True)
+        (ws / GATE_DIR / "findings.json").write_text(
+            json.dumps(findings, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        driver = _make_draft_driver(request)
+
+        async def run() -> None:
+            try:
+                await driver.run_session(task_id, review_prompt, cwd=ws, max_turns=16, max_budget_usd=0.5)
+            except Exception as e:
+                print(f"❌ 任务 {task_id} 闸门复核失败：{e}")
+
+        hold_background(asyncio.create_task(run()))
+        store.append_events(
+            task_id,
+            [GenEvent(EventKind.QUALITY, {"phase": "disclosure-scan", "findings": len(findings)})],
+        )
+        return {"findings": len(findings), "gate": gate}
+
+    @protected.get("/api/tasks/{task_id}/gate")
+    def gate_report(task_id: str) -> dict:
+        """闸门报告：披露命中清单 + 裁决进度 + agent 复核意见 + 整课回归末次质检。"""
+        task = store.get_task(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        gate = _load_gate(task)
+        review_md = ""
+        f = _gate_file(task, "review.md")
+        if f and f.is_file():
+            review_md = f.read_text(encoding="utf-8")[-2000:]
+        last_qc = None
+        for e in store.query_events(task_id, kind=EventKind.QUALITY):
+            last_qc = e.payload
+        return {
+            "status": task["status"],
+            "findings": gate["findings"],
+            "decisions": gate["decisions"],
+            "review_md": review_md,
+            "last_quality": last_qc,
+        }
+
+    @protected.post("/api/tasks/{task_id}/gate/decide")
+    def gate_decide(task_id: str, body: dict) -> dict:
+        """逐条裁决：fix（改后重扫）/ remove（删）/ waive（豁免必须留证）。"""
+        task = store.get_task(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        gate = _load_gate(task)
+        try:
+            index = int(body.get("index"))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="index 必须是命中项序号")
+        action = body.get("action")
+        if action not in ("fix", "remove", "waive"):
+            raise HTTPException(status_code=422, detail="action 只能是 fix/remove/waive")
+        note = str(body.get("note") or "").strip()
+        if action == "waive" and not note:
+            raise HTTPException(status_code=422, detail="豁免必须留证（note 必填）")
+        if not 0 <= index < len(gate["findings"]):
+            raise HTTPException(status_code=404, detail="命中项不存在")
+        gate["decisions"][str(index)] = {"action": action, "note": note}
+        _save_gate(task, gate)
+        return {"index": index, "decided": gate["decisions"][str(index)]}
+
+    @protected.post("/api/tasks/{task_id}/gate/pass")
+    def gate_pass(task_id: str) -> dict:
+        """闸门放行：全部命中已裁决才允许——course.json status=approved（23 票发布消费）。"""
+        task = store.get_task(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        if task["status"] != "generated":
+            raise HTTPException(status_code=409, detail=f"当前状态 {task['status']} 不在闸门")
+        gate = _load_gate(task)
+        pending = [i for i in range(len(gate["findings"])) if str(i) not in gate["decisions"]]
+        if pending:
+            raise HTTPException(
+                status_code=409,
+                detail=f"还有 {len(pending)} 条命中未裁决（序号 {pending[:5]}…）",
+            )
+        ws = Path(task["workspace"])
+        course_json = ws / "course.json"
+        data = json.loads(course_json.read_text(encoding="utf-8"))
+        data["status"] = "approved"
+        course_json.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        store.update_task(task_id, status="gated")
+        return {"status": "gated", "next": "发布（23 号票 publish）已解锁"}
 
     @app.on_event("startup")
     async def resume_unfinished() -> None:

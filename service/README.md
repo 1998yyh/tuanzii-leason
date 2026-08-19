@@ -59,6 +59,11 @@ cd service && node --test vendor/validate-course.test.mjs
 | `GET /api/tasks/{id}/batches` | Bearer access token | 批次报告：各批质检/章节/NOTES 尾部 |
 | `POST /api/tasks/{id}/batches/approve` | Bearer access token | 放行当前批：deferred → 续跑（全批完成落 generated） |
 | `POST /api/tasks/{id}/batches/reject` | Bearer access token | 打回当前批：评语写 NOTES.md + checkpoint 回退 + 重做 |
+| `GET /gate/{id}` | 壳公开 | 发布闸门页（22 号票） |
+| `POST /api/tasks/{id}/gate/scan` | Bearer access token | 两段式披露扫描（硬规则同步 + agent 复核后台）+ 强制 manual-review |
+| `GET /api/tasks/{id}/gate` | Bearer access token | 闸门报告：命中清单 + 裁决进度 + agent 复核意见 |
+| `POST /api/tasks/{id}/gate/decide` | Bearer access token | 命中逐条裁决（fix/remove/waive，豁免必须留证） |
+| `POST /api/tasks/{id}/gate/pass` | Bearer access token | 放行：全部裁决完 → course.json status=approved（23 票发布消费） |
 
 > 新端点一律注册到 `app/main.py` 的 `protected` 路由器（默认带 JWT 依赖）；
 > 开公开端点必须站长明确同意，不要直接挂到 app 上。
