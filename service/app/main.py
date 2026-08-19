@@ -111,6 +111,56 @@ def create_app(store: EventStore | None = None) -> FastAPI:
         """服务首页：开课入口 + 任务列表（壳公开，数据走 JWT API）。"""
         return HTMLResponse((PAGES_DIR / "home.html").read_text(encoding="utf-8"))
 
+    # ---- 登录（账号密码走 tuanzi-server-base；本地开发可开直通道） ----
+
+    @app.post("/api/auth/login")
+    async def auth_login(body: dict) -> dict:
+        """账号密码登录：代理转发 tuanzi-server-base 的 POST /auth/login 换 access token。
+
+        本服务只做本地验签（共享 JWT_SECRET），账号体系完全复用 server-base。
+        """
+        import os
+
+        import httpx
+
+        base = os.environ.get("TUANZI_AUTH_BASE", "http://127.0.0.1:3000")
+        try:
+            resp = await asyncio.to_thread(
+                lambda: httpx.post(
+                    f"{base}/auth/login",
+                    json={"login": body.get("login"), "password": body.get("password")},
+                    timeout=8,
+                )
+            )
+        except httpx.HTTPError as e:
+            raise HTTPException(
+                status_code=502, detail=f"登录服务不可达（{base}）：{e}"
+            ) from e
+        if resp.status_code not in (200, 201):
+            raise HTTPException(status_code=401, detail="用户名或密码错误")
+        token_value = resp.json().get("accessToken")
+        if not token_value:
+            raise HTTPException(status_code=502, detail="登录服务响应异常（无 accessToken）")
+        return {"accessToken": token_value}
+
+    @app.post("/api/auth/dev-token")
+    def auth_dev_token() -> dict:
+        """本地开发直通：现签 access token（仅 DEV_LOGIN=1 时存在，生产不配即 404）。"""
+        import os
+        import time
+
+        import jwt as pyjwt
+
+        if os.environ.get("DEV_LOGIN") != "1":
+            raise HTTPException(status_code=404, detail="Not Found")
+        secret = get_jwt_secret()
+        token_value = pyjwt.encode(
+            {"sub": "chief", "type": "access", "exp": int(time.time()) + 86400},
+            secret,
+            algorithm="HS256",
+        )
+        return {"accessToken": token_value}
+
     @app.get("/process/{task_id}", response_class=HTMLResponse)
     def process_page(task_id: str) -> HTMLResponse:
         """实时过程页壳（公开）；所有过程数据走 JWT 保护的 API，未登录只见空壳。"""
