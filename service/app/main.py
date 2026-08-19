@@ -631,6 +631,113 @@ def create_app(store: EventStore | None = None) -> FastAPI:
         store.update_task(task_id, status="gated")
         return {"status": "gated", "next": "发布（23 号票 publish）已解锁"}
 
+    # ---- 发布端到端（23 号票）：闸门放行 → publish → 课对访客可见 ----
+
+    REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+
+    def _publish_targets() -> tuple[Path, str]:
+        """发布目标从环境注入（systemd 配真实值；本地 e2e 配 tmp/裸仓）。"""
+        import os
+
+        web_root = os.environ.get("SERVICE_WEB_ROOT")
+        remote = os.environ.get("SERVICE_GIT_REMOTE")
+        if not web_root or not remote:
+            raise HTTPException(
+                status_code=409,
+                detail="发布目标未配置：需 SERVICE_WEB_ROOT 与 SERVICE_GIT_REMOTE 环境变量",
+            )
+        return Path(web_root), remote
+
+    def _promote_course(task: dict, repo_root: Path) -> str:
+        """生成课转正：workspaces/<tid>/ → repo courses/<slug>/（白名单拷贝）。
+
+        白名单 = 课程本体（index.html/course.json/lessons/reference/assets/workspace），
+        SDK 布线（.claude/.claude-config）与闸门记录（gate/）留在工作区。
+        """
+        import re
+        import shutil
+
+        ws = Path(task["workspace"])
+        course = json.loads((ws / "course.json").read_text(encoding="utf-8"))
+        slug = str(course.get("slug") or "").strip()
+        if not slug:
+            title = str(course.get("title") or "").strip()
+            slug = re.sub(r"[^a-z0-9-]+", "-", title.lower()).strip("-") or "course"
+        dest = repo_root / "courses" / slug
+        dest.mkdir(parents=True, exist_ok=True)
+        for name in ("index.html", "course.json", "lessons", "reference", "assets", "workspace"):
+            src = ws / name
+            if not src.exists():
+                continue
+            if src.is_dir():
+                shutil.copytree(src, dest / name, dirs_exist_ok=True)
+            else:
+                shutil.copy2(src, dest / name)
+        return slug
+
+    @protected.post("/api/tasks/{task_id}/publish")
+    async def publish_task(task_id: str) -> dict:
+        """发布生成课：闸门放行（gated+approved）→ 转正 → 14 号发布原语 → 访客可见。"""
+        task = store.get_task(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        if task["status"] != "gated":
+            raise HTTPException(
+                status_code=409,
+                detail=f"当前状态 {task['status']} 未过闸门（gate/pass 放行后才能发布）",
+            )
+        from app.publish import PublishError, publish as run_publish
+
+        web_root, remote = _publish_targets()
+        try:
+            slug = await asyncio.to_thread(_promote_course, task, REPO_ROOT)
+            result = await asyncio.to_thread(
+                run_publish,
+                slug,
+                repo_root=REPO_ROOT,
+                web_root=web_root,
+                remote_url=remote,
+            )
+        except PublishError as e:
+            raise HTTPException(status_code=500, detail=f"发布失败：{e}") from e
+        store.update_task(task_id, status="published")
+        return {
+            "status": "published",
+            "slug": result.slug,
+            "commit_sha": result.commit_sha,
+            "web_root": str(result.web_root),
+        }
+
+    @protected.post("/api/publish/{slug}")
+    async def publish_existing(slug: str) -> dict:
+        """通用发布口：手写课（rag 等已在 courses/ 的课）从同一入口触发发布。
+
+        CVM 本地路径：build + 本地拷 web 根 + git push（手写课源已在 origin，
+        push 是 no-op 对账），两类课共用一个口、web 根只有一个写入者。
+        """
+        from app.publish import PublishError, publish as run_publish
+
+        course_dir = REPO_ROOT / "courses" / slug
+        if not (course_dir / "course.json").is_file():
+            raise HTTPException(status_code=404, detail=f"courses/{slug}/ 不存在")
+        web_root, remote = _publish_targets()
+        try:
+            result = await asyncio.to_thread(
+                run_publish,
+                slug,
+                repo_root=REPO_ROOT,
+                web_root=web_root,
+                remote_url=remote,
+            )
+        except PublishError as e:
+            raise HTTPException(status_code=500, detail=f"发布失败：{e}") from e
+        return {
+            "status": "published",
+            "slug": result.slug,
+            "commit_sha": result.commit_sha,
+            "web_root": str(result.web_root),
+        }
+
     @app.on_event("startup")
     async def resume_unfinished() -> None:
         """启动扫描：崩溃/重启遗留的 running 任务凭 session_id 自动 resume 续命。"""

@@ -232,3 +232,27 @@ def test_stream_pushes_new_events_until_terminal(
     ]
     assert kinds == ["text", "quality"]  # 历史 1 条 + 实时新增 1 条
     assert "event: end" in text
+
+
+# ---- 发布端到端 API（23 号票）：闸门前提 + 发布目标配置 ----
+
+def test_publish_task_requires_gated(client: TestClient, store: EventStore):
+    """未过闸门（非 gated）发布：409。"""
+    store.create_task("t1", slug="x")
+    store.update_task("t1", status="generated")
+    resp = client.post("/api/tasks/t1/publish", headers=AUTH)
+    assert resp.status_code == 409
+    assert "未过闸门" in resp.json()["detail"]
+
+
+def test_publish_requires_targets_config(
+    client: TestClient, store: EventStore, monkeypatch: pytest.MonkeyPatch
+):
+    """发布目标（SERVICE_WEB_ROOT/SERVICE_GIT_REMOTE）未配置：409 清晰报错。"""
+    monkeypatch.delenv("SERVICE_WEB_ROOT", raising=False)
+    monkeypatch.delenv("SERVICE_GIT_REMOTE", raising=False)
+    store.create_task("t1", slug="x")
+    store.update_task("t1", status="gated")
+    resp = client.post("/api/tasks/t1/publish", headers=AUTH)
+    assert resp.status_code == 409
+    assert "SERVICE_WEB_ROOT" in resp.json()["detail"]
