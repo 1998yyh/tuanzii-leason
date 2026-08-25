@@ -14,10 +14,8 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from app.driver import SessionDriver
+from app.prompts import get_prompt
 from app.store import EventStore
-
-# resume 续跑时的兜底指令（任务表存了开课 prompt 则用原 prompt）
-RESUME_FALLBACK_PROMPT = "继续刚才的任务。"
 
 ResumeRunner = Callable[[str, str, Path, str], Awaitable[None]]
 
@@ -65,7 +63,7 @@ async def scan_and_dispatch(
             continue
         ws = Path(workspace)
         driver.prepare_workspace(ws)
-        prompt = task.get("prompt") or RESUME_FALLBACK_PROMPT
+        prompt = task.get("prompt") or get_prompt(store, "RESUME_FALLBACK_PROMPT")
         bg = asyncio.create_task(_guard(run, task_id, prompt, ws, session_id, store))
         _background.add(bg)
         bg.add_done_callback(_background.discard)

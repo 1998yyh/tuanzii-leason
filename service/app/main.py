@@ -7,16 +7,21 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import Scope
 
 from app.auth import TokenRejected, verify_access_token
 from app.config import get_jwt_secret
 from app.driver import DriverError, SessionDriver, build_answer_map  # noqa: F401（build_answer_map 供测试消费）
 from app.events import EventKind, GenEvent
+from app.prompts import PROMPT_DEFAULTS, PROMPT_META, get_prompt, render_prompt
 from app.questions import QuestionBroker
 from app.store import DEFAULT_DB_PATH, EventStore
 from app.supervisor import hold_background, scan_and_dispatch
@@ -26,27 +31,6 @@ ASK_PROMPT = (
     "请立即使用 AskUserQuestion 工具问我一个问题：demo 课程示例代码用深色还是浅色主题"
     "（两个选项：深色 / 浅色）。等站长在网页上回答后，复述站长选择的主题，"
     "然后用一句话结束。不要做其他任何事。"
-)
-
-# 开课草案收敛 prompt（19 号票）：表单要素 → workspace/ 下的任务定义两件套
-# （validate-course.mjs 的必需路径检查按 skill 布局要求 workspace/ 子目录）
-DRAFT_PROMPT = (
-    "请读取 teach-yourself-skill 的 SKILL.md 及其任务定义相关参考，把站长在网页"
-    "表单里填的开课要素收敛成两份草案文件，写到当前工作区的 workspace/ 子目录：\n"
-    "1. workspace/MISSION.md（任务定义）\n"
-    "2. workspace/COURSE-GENERATION-SPEC.md（课程生成规格）\n"
-    "表单要素（JSON）：{form_json}\n"
-    "只写这两份草案文件，不要开始生成任何课程内容。写完用一句话汇报。"
-)
-
-# 整课规划 prompt（20 号票）：锁定后产 course.json + 蓝图（章列表的唯一来源）
-PLAN_PROMPT = (
-    "请读当前工作区 workspace/ 下的 MISSION.md 与 COURSE-GENERATION-SPEC.md，"
-    "按 MISSION 的时长要求做出整课规划，写到当前工作区：\n"
-    "1. course.json——顶层课程元数据，lessons 数组列出全部章节"
-    "（每章 number/title/summary/href/markdown 路径，markdown 放 lessons/ 下）；\n"
-    "2. workspace/COURSE-BLUEPRINT.md（课程蓝图）。\n"
-    "只做规划，不写任何章节正文。写完用一句话汇报总章数。"
 )
 
 # 开课任务的工作区根（每任务一个独立目录，互不串台）
@@ -59,8 +43,40 @@ SPEC_FILE = "COURSE-GENERATION-SPEC.md"
 REQUIRED_FORM_KEYS = ("topic", "gate_mode")
 VALID_GATE_MODES = ("auto", "batch")
 
-# 过程页等静态壳的存放处（页面壳公开、数据全走 JWT API）
-PAGES_DIR = Path(__file__).resolve().parent / "pages"
+# 仓库根（service/app/main.py → 上三级）：本地课程列表读仓库根 courses.json 用
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+# workbench SPA 构建产物默认位置（create_app 可注入 tmp 覆盖，测试不碰真 dist）
+DEFAULT_WORKBENCH_DIST = REPO_ROOT / "workbench" / "dist"
+
+
+class SPAStaticFiles(StaticFiles):
+    """SPA 静态伺服：文件命中直出，未命中回退 index.html 交给前端路由。
+
+    挂在路由表末尾兜底（mount "/"）——正常 /api、/preview、/health 请求在
+    前面的路由已命中，漏到这里的只有两类：SPA 前端路由（/login、/process/x…
+    回 index.html）与未知 API 路径。后者必须保 JSON 404 排除在回退之外，
+    否则 API 客户端收到 HTML 懵圈。
+    """
+
+    EXCLUDED_PREFIXES = ("/api", "/preview", "/health", "/static")
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        try:
+            return await super().get_response(path, scope)
+        except StarletteHTTPException as exc:
+            # 排除判断走 scope["path"] 原始请求路径——starlette 会把传进来的
+            # path 剥前导斜杠（get_path 的 normpath 加工），拿它做前缀匹配必翻车
+            raw = scope.get("path", "") or "/"
+            excluded = any(
+                raw == p or raw.startswith(p + "/") for p in self.EXCLUDED_PREFIXES
+            )
+            if exc.status_code != 404 or excluded:
+                raise
+            index = Path(self.directory) / "index.html"
+            if not index.is_file():
+                # dist 未构建：404 裸着也比 500 强（check_dir=False 就是为了启动不炸）
+                raise
+            return FileResponse(index)
 
 # 任务终态：SSE 推完全部事件后关流（20/21 号票扩展更多状态时同步维护）。
 # deferred/locked 是「本阶段结束」的挂起等站长态；generated/needs_human 是
@@ -91,8 +107,15 @@ def require_access_token(request: Request) -> str:
         raise HTTPException(status_code=401, detail=str(e)) from e
 
 
-def create_app(store: EventStore | None = None) -> FastAPI:
-    """构造 FastAPI 应用；构造期就校验 JWT_SECRET，缺失直接拒启（不裸奔）。"""
+def create_app(
+    store: EventStore | None = None,
+    workbench_dist: Path | str | None = None,
+) -> FastAPI:
+    """构造 FastAPI 应用；构造期就校验 JWT_SECRET，缺失直接拒启（不裸奔）。
+
+    workbench_dist：SPA 构建产物目录，默认仓库 workbench/dist；
+    测试注入 tmp 目录（哨兵 index.html + assets），不碰真构建产物。
+    """
     get_jwt_secret()  # 触发密钥校验：宁可启动失败，也不能带病常驻
 
     if store is None:
@@ -105,11 +128,6 @@ def create_app(store: EventStore | None = None) -> FastAPI:
     def health() -> dict:
         """公开健康检查：systemd / Nginx 探活用。"""
         return {"status": "ok"}
-
-    @app.get("/", response_class=HTMLResponse)
-    def home_page() -> HTMLResponse:
-        """服务首页：开课入口 + 任务列表（壳公开，数据走 JWT API）。"""
-        return HTMLResponse((PAGES_DIR / "home.html").read_text(encoding="utf-8"))
 
     # ---- 生成课预览（发布前的创作者视角；发布后的访客归宿是门户 9000） ----
 
@@ -160,7 +178,8 @@ def create_app(store: EventStore | None = None) -> FastAPI:
 
         import httpx
 
-        base = os.environ.get("TUANZI_AUTH_BASE", "http://127.0.0.1:3000")
+        # 尾斜杠规范化：env 值若带 / 结尾会拼出 //auth/login 双斜杠
+        base = os.environ.get("TUANZI_AUTH_BASE", "http://127.0.0.1:3000").rstrip("/")
         try:
             resp = await asyncio.to_thread(
                 lambda: httpx.post(
@@ -198,26 +217,6 @@ def create_app(store: EventStore | None = None) -> FastAPI:
         )
         return {"accessToken": token_value}
 
-    @app.get("/process/{task_id}", response_class=HTMLResponse)
-    def process_page(task_id: str) -> HTMLResponse:
-        """实时过程页壳（公开）；所有过程数据走 JWT 保护的 API，未登录只见空壳。"""
-        return HTMLResponse((PAGES_DIR / "process.html").read_text(encoding="utf-8"))
-
-    @app.get("/course/new", response_class=HTMLResponse)
-    def course_form_page() -> HTMLResponse:
-        """开课表单页壳（公开）；提交/草案/锁定全走 JWT 保护的 API。"""
-        return HTMLResponse((PAGES_DIR / "course-form.html").read_text(encoding="utf-8"))
-
-    @app.get("/review/{task_id}", response_class=HTMLResponse)
-    def review_page(task_id: str) -> HTMLResponse:
-        """批次验收页壳（公开）；批次报告与放行/打回全走 JWT 保护的 API。"""
-        return HTMLResponse((PAGES_DIR / "review.html").read_text(encoding="utf-8"))
-
-    @app.get("/gate/{task_id}", response_class=HTMLResponse)
-    def gate_page(task_id: str) -> HTMLResponse:
-        """发布闸门页壳（公开）；扫描/裁决/放行全走 JWT 保护的 API。"""
-        return HTMLResponse((PAGES_DIR / "gate.html").read_text(encoding="utf-8"))
-
     # 受保护路由器：新端点一律注册到这里（默认带 JWT 依赖）；
     # 要开公开端点必须站长明确同意（见 service/README.md），不要直接挂到 app 上。
     protected = APIRouter(dependencies=[Depends(require_access_token)])
@@ -247,6 +246,70 @@ def create_app(store: EventStore | None = None) -> FastAPI:
                 }
                 for t in seen.values()
             ]
+        }
+
+    # ---- Agent 设置与门户课程列表（首页四 tab 数据源） ----
+
+    @protected.get("/api/settings/prompts")
+    def list_agent_prompts() -> dict:
+        """提示词列表：生效值 + 覆盖状态 + 占位符说明（Agent 设置页数据源）。"""
+        return {
+            "prompts": [
+                {
+                    "name": name,
+                    "label": meta["label"],
+                    "description": meta["description"],
+                    "placeholders": meta["placeholders"],
+                    "value": get_prompt(store, name),
+                    "default": PROMPT_DEFAULTS[name],
+                    "overridden": store.get_setting(f"prompt:{name}") is not None,
+                }
+                for name, meta in PROMPT_META.items()
+            ]
+        }
+
+    @protected.put("/api/settings/prompts/{name}")
+    def put_agent_prompt(name: str, body: dict) -> dict:
+        """覆盖/恢复某条提示词：value 非空字符串落覆盖；null（或缺省）恢复默认。"""
+        if name not in PROMPT_DEFAULTS:
+            raise HTTPException(status_code=404, detail="未知提示词")
+        value = body.get("value")
+        if value is None:
+            store.delete_setting(f"prompt:{name}")
+            return {"name": name, "overridden": False, "value": PROMPT_DEFAULTS[name]}
+        if not isinstance(value, str) or not value.strip():
+            raise HTTPException(
+                status_code=422, detail="value 必须是非空字符串（恢复默认请传 null）"
+            )
+        store.set_setting(f"prompt:{name}", value)
+        return {"name": name, "overridden": True, "value": value}
+
+    @protected.get("/api/courses")
+    def list_portal_courses() -> dict:
+        """门户课程列表（首页课程 tab）：已发布 web 根优先，回落仓库根构建产物。
+
+        portal_base_url 是课程页跳转链接的基座（PORTAL_BASE_URL 环境变量，
+        未配置时前端只展示信息不出链接）。courses.json 坏文件换下一个候选。
+        """
+        candidates: list[Path] = []
+        web_root = os.environ.get("SERVICE_WEB_ROOT")
+        if web_root:
+            candidates.append(Path(web_root) / "courses.json")
+        candidates.append(REPO_ROOT / "courses.json")
+        courses: list = []
+        for path in candidates:
+            if not path.is_file():
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(data, list):
+                courses = data
+                break
+        return {
+            "courses": courses,
+            "portal_base_url": os.environ.get("PORTAL_BASE_URL") or None,
         }
 
     @protected.get("/api/tasks/{task_id}/events")
@@ -364,12 +427,18 @@ def create_app(store: EventStore | None = None) -> FastAPI:
         task_id = f"course-{uuid.uuid4().hex[:8]}"
         driver = _make_draft_driver(request)
         workspace = driver.prepare_workspace(WORKSPACES_DIR / task_id)
+        # 草案目录预建 + 绝对路径进 prompt（锚点钉死，agent 没有自由裁量权）
+        docs_dir = workspace.resolve() / WORKSPACE_DOCS
+        docs_dir.mkdir(parents=True, exist_ok=True)
         store.create_task(task_id, slug=task_id)
         store.update_task(
             task_id,
             status="drafting",
-            prompt=DRAFT_PROMPT.format(
-                form_json=json.dumps(body, ensure_ascii=False)
+            prompt=render_prompt(
+                store,
+                "DRAFT_PROMPT",
+                form_json=json.dumps(body, ensure_ascii=False),
+                docs_dir=docs_dir,
             ),
             workspace=str(workspace.resolve()),
             gate_mode=body["gate_mode"],
@@ -450,31 +519,34 @@ def create_app(store: EventStore | None = None) -> FastAPI:
         store.update_task(task_id, status="locked")
         gate_mode = task.get("gate_mode")
 
-        # 全自动模式：锁定即点火批次生成循环（21 号票接 batch 模式的验收挂起点）。
+        # 锁定即点火批次生成循环（两种模式同路）：auto 全程不停跑到发布闸门；
+        # batch 每批产完由循环自己 defer 挂起等验收（batch_loop 按 gate_mode
+        # 决定批间是否挂起——点火入口不分模式，21 号票漏接的 batch 首次点火）。
         # generating 在此同步置位：防二次 lock 双跑，且规划会话期间 SSE 不因
         # locked 被当终态关流。
-        if gate_mode == "auto":
-            from app.batch_loop import resume_generation
+        from app.batch_loop import resume_generation
 
-            store.update_task(task_id, status="generating")
+        store.update_task(task_id, status="generating")
 
-            driver = _make_draft_driver(request)
-            ws = Path(task["workspace"])
+        driver = _make_draft_driver(request)
+        ws = Path(task["workspace"])
 
-            async def run() -> None:
-                try:
-                    # 规划会话产 course.json（章列表唯一来源），再进批次循环
-                    #（循环重入复用崩溃续跑同一条路径，解析兜底在那边统一处理）
-                    await driver.run_session(task_id, PLAN_PROMPT, cwd=ws)
-                    if not await resume_generation(
-                        task_id, store=store, driver=driver
-                    ):
-                        raise RuntimeError("规划会话未产出可用章列表")
-                except Exception as e:
-                    print(f"❌ 任务 {task_id} 生成循环失败：{e}")
-                    store.update_task(task_id, status="failed")
+        async def run() -> None:
+            try:
+                # 规划会话产 course.json（章列表唯一来源），再进批次循环
+                #（循环重入复用崩溃续跑同一条路径，解析兜底在那边统一处理）
+                await driver.run_session(
+                    task_id, render_prompt(store, "PLAN_PROMPT", ws=ws), cwd=ws
+                )
+                if not await resume_generation(
+                    task_id, store=store, driver=driver
+                ):
+                    raise RuntimeError("规划会话未产出可用章列表")
+            except Exception as e:
+                print(f"❌ 任务 {task_id} 生成循环失败：{e}")
+                store.update_task(task_id, status="failed")
 
-            hold_background(asyncio.create_task(run()))
+        hold_background(asyncio.create_task(run()))
         return {
             "status": "locked",
             "gate_mode": gate_mode,
@@ -890,5 +962,10 @@ def create_app(store: EventStore | None = None) -> FastAPI:
                 await asyncio.sleep(SSE_POLL_SECONDS)
 
         return StreamingResponse(pump(), media_type="text/event-stream")
+
+    # SPA 伺服兜底（路由表末尾，big-bang 切换 17 号票）：全部前端路由回退
+    # index.html；check_dir=False——dist 未构建时启动不炸，请求时裸 404
+    dist = Path(workbench_dist) if workbench_dist is not None else DEFAULT_WORKBENCH_DIST
+    app.mount("/", SPAStaticFiles(directory=dist, html=True, check_dir=False), name="workbench")
 
     return app

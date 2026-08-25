@@ -46,6 +46,12 @@ CREATE TABLE IF NOT EXISTS questions (
     created_at  TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
+-- 站长可调配置（Agent 设置页）：key 定名空间（prompt:<NAME> = 提示词覆盖）
+CREATE TABLE IF NOT EXISTS settings (
+    key         TEXT PRIMARY KEY,
+    value       TEXT NOT NULL,
+    updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
 """
 
 # 服务默认状态库路径（相对服务工作目录 service/；测试/演示显式注入 tmp 库）
@@ -227,3 +233,27 @@ class EventStore:
         if q["answer"] is not None:
             q["answer"] = json.loads(q["answer"])
         return q
+
+    # ---- 站长配置（settings 表，Agent 设置页的存储底座） ----
+
+    def get_setting(self, key: str) -> str | None:
+        """读配置值；未设置返回 None（调用方回落代码默认）。"""
+        row = self._conn.execute(
+            "SELECT value FROM settings WHERE key = ?", (key,)
+        ).fetchone()
+        return row["value"] if row else None
+
+    def set_setting(self, key: str, value: str) -> None:
+        """写配置（幂等 upsert）。"""
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, datetime('now')) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, "
+                "updated_at = excluded.updated_at",
+                (key, value),
+            )
+
+    def delete_setting(self, key: str) -> None:
+        """删配置（恢复默认语义：删了调用方自然回落代码默认）。"""
+        with self._conn:
+            self._conn.execute("DELETE FROM settings WHERE key = ?", (key,))

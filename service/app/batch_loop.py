@@ -16,6 +16,7 @@ from typing import Any, Awaitable, Callable
 from app.driver import SessionDriver
 from app.events import EventKind, GenEvent
 from app.pipeline import ValidateOutcome, Verdict, run_render_validate
+from app.prompts import render_prompt
 from app.store import EventStore
 
 # 每批章数（spec：3-4 章一批，取 4）
@@ -26,15 +27,6 @@ MAX_BATCH_RETRIES = 3
 BATCH_MAX_TURNS = 80
 BATCH_MAX_BUDGET_USD = 10.0
 
-# 章节写作会话的 prompt 模板（喂任务定义 + 本批章 + 已完成上下文）
-WRITE_BATCH_PROMPT = (
-    "继续按工作区的 MISSION.md 与 COURSE-GENERATION-SPEC.md 生产课程。"
-    "已完成章节：{done_list}（伏笔与 NOTES 已在工作区，衔接它们）。"
-    "本次只写以下章节的 Markdown 文件（路径按 course.json 的 markdown 字段）：\n{chapter_list}\n"
-    "每章写完自检：示例可运行、与已完成章衔接、不引入未回收伏笔。"
-    "只写这些章的 md，不要动其他文件，不要写 HTML（渲染由服务端管线负责）。"
-)
-
 
 async def default_writer(
     driver: SessionDriver,
@@ -42,9 +34,13 @@ async def default_writer(
     course_root: Path,
     chapters: list[dict],
     done: list[str],
+    store: EventStore,
 ) -> None:
     """真 SDK 会话写一批章（事件自动落库）；失败抛 DriverError 由循环收口。"""
-    prompt = WRITE_BATCH_PROMPT.format(
+    prompt = render_prompt(
+        store,
+        "WRITE_BATCH_PROMPT",
+        course_root=course_root,
         done_list="、".join(done) if done else "（本批是第一批）",
         chapter_list="\n".join(
             f"- 第 {c['num']} 章：{c['title']}" for c in chapters
@@ -87,7 +83,9 @@ async def run_generation_loop(
     batches = [
         chapters[i : i + batch_size] for i in range(0, len(chapters), batch_size)
     ]
-    write = writer or (lambda tid, chs, done: default_writer(driver, tid, course_root, chs, done))
+    write = writer or (
+        lambda tid, chs, done: default_writer(driver, tid, course_root, chs, done, store)
+    )
     store.update_task(task_id, status="generating")
 
     for batch_index in range(checkpoint.get("batch", 0), len(batches)):

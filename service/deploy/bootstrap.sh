@@ -107,6 +107,8 @@ if [ ! -f /etc/tuanzii-gen.env ]; then
 # 生成服务密钥（chmod 600，不进仓库）。填好后再 systemctl start。
 ANTHROPIC_API_KEY=
 JWT_SECRET=
+# 登录代理目标：tuanzi-server-base 地址（不带尾斜杠；本机 Nginx 反代 + 全局 /api 前缀）
+TUANZI_AUTH_BASE=http://43.140.214.49/api
 ENVEOF
   chmod 600 /etc/tuanzii-gen.env
   echo "⚠️ 已生成 /etc/tuanzii-gen.env 骨架——请填入 ANTHROPIC_API_KEY 与 JWT_SECRET（与 tuanzi-server-base 共享）"

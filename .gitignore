@@ -3,6 +3,8 @@ deploy.env
 
 # 构建产物（本地 build.py / 部署生成，勿提交）
 dist/
+# workbench SPA dist 例外：提交进 git（部署链 = CVM git pull + 重启，CVM 不装 node）
+!workbench/dist/
 
 # 依赖与练习工作区（体积巨大）
 **/node_modules/
@@ -19,6 +21,8 @@ __pycache__/
 *.log
 .env
 .env.*
+# 本地调试 env 模板是占位符（无真值），必须进仓库
+!.env.local.example
 
 # 生成服务（Python venv 与测试缓存，不进仓库）
 service/.venv/

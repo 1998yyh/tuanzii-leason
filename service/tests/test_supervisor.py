@@ -9,7 +9,8 @@ import pytest
 
 from app.driver import SessionDriver
 from app.store import EventStore
-from app.supervisor import RESUME_FALLBACK_PROMPT, scan_and_dispatch
+from app.prompts import RESUME_FALLBACK_PROMPT
+from app.supervisor import scan_and_dispatch
 
 
 @pytest.fixture

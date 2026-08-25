@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 import time
@@ -10,6 +11,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from app.driver import SessionDriver
 from app.events import EventKind, GenEvent
 from app.main import create_app
 from app.store import EventStore
@@ -137,8 +139,12 @@ def test_draft_task_flow(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """draft 任务：建（drafting）→ 收敛完成 → 编辑保存 → 锁定（locked+gate_mode）。
-    假 API key 让后台收敛会话停在慢启动，drafting 状态在测试窗口内稳定。"""
+    """draft 任务：建（drafting）→ 收敛完成 → 编辑保存 → 锁定点火（generating）。
+    会话挂起桩让所有后台会话停在点火前——状态在测试窗口内稳定（不碰真 SDK）。"""
+    async def _hang(self, *a, **k):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(SessionDriver, "run_session", _hang)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-not-real")
     resp = client.post("/api/tasks/draft", headers=AUTH, json=DRAFT_FORM)
     assert resp.status_code == 200
@@ -161,11 +167,11 @@ def test_draft_task_flow(
     assert resp.status_code == 200
     assert Path(ws, "workspace", "MISSION.md").read_text(encoding="utf-8") == "# 任务（编辑版）"
 
-    # 锁定：状态 + 闸门模式落库（batch 不点火循环）
+    # 锁定即点火（两种模式同路，21 号票断链修复）：generating 同步置位
     resp = client.post(f"/api/tasks/{task_id}/lock", headers=AUTH)
     assert resp.status_code == 200
     task = store.get_task(task_id)
-    assert task["status"] == "locked"
+    assert task["status"] == "generating"
     assert task["gate_mode"] == "batch"
 
 
