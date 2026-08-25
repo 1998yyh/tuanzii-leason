@@ -5,6 +5,10 @@
 
 - 技术栈：Python（FastAPI + claude-agent-sdk）+ PyJWT
 - 只绑 `127.0.0.1:9100`（写死在 `app/__main__.py`，不进配置），公网走 Nginx 反代；API key / 发布权限永不出网
+- 前端：站长控制台是 `workbench/` SPA（Vue 3，2026-08 重建）——生产由本服务末尾 mount 直出
+  `workbench/dist/`（SPA 路由回退 index.html，`/api`/`/preview`/`/health` 排除保 JSON 404）
+- 登录：SPA `/login` 路由（全站唯一登录入口，受保护页 401 统一跳此、登后回跳原页），
+  账号密码经 `POST /api/auth/login` 代理到 tuanzi-server-base 换 access token
 - 鉴权：复用 tuanzi-server-base 的 JWT 登录态，本地验签（见 `app/auth.py`），
   判定逻辑与其 `src/auth/jwt.strategy.ts` 逐字对齐
 
@@ -14,7 +18,10 @@
 |---|---|
 | `JWT_SECRET` | **必填**，与 tuanzi-server-base 共享的 HS256 签名密钥；缺失服务拒绝启动 |
 | `ANTHROPIC_API_KEY` | **Agent SDK 凭证**（按量计费，按 2026-02 条款合规路线）；缺失时 demo/生成会话清晰报错 |
+| `TUANZI_AUTH_BASE` | 登录代理目标（tuanzi-server-base 地址，**不带尾斜杠**，注意其有全局 `/api` 前缀）；缺省 `http://127.0.0.1:3000` |
+| `DEV_LOGIN` | 仅本地开发：`=1` 时开放 `POST /api/auth/dev-token` 直签通道（sub=chief，24h）；**生产不配，配了等于开直签后门** |
 | `DEMO_BASE_URL` / `DEMO_MODEL` | 可选，兼容端点演示场景（如 `https://api.deepseek.com/anthropic` + `deepseek-chat`）；不设则直连 Anthropic |
+| `PORTAL_BASE_URL` | 可选，门户站基座（如 `http://localhost:8000` 本地 / 生产 `:9000`）；首页课程 tab 拼「打开课程」跳转链接用，不配则只展示课程信息不出链接 |
 
 ## 本地起服务
 
@@ -22,14 +29,39 @@
 cd service
 python3 -m venv .venv
 .venv/bin/pip install -r requirements-dev.txt
-export JWT_SECRET="<与 tuanzi-server-base 一致的密钥>"
-.venv/bin/python -m app
+cp .env.local.example .env.local   # 填值：JWT_SECRET 必填；DEV_LOGIN=1 开免密直通；key/兼容端点按需
+./dev.sh                           # 从 .env.local 读环境变量起服务（只绑 127.0.0.1:9100）
 ```
+
+> `.env.local` 已 gitignore（真密钥不落仓库）；`.env.local.example` 是纯占位符模板。
+> 改 env 后重跑 `./dev.sh` 生效（进程不热读环境变量）。
+
+## workbench SPA（站长控制台）
+
+前端在仓库根 `workbench/`（Vue 3 + Vite + TS + naive-ui，无 Pinia）。本地开发两步：
+
+```bash
+cd service && ./dev.sh        # 1. 起后端（127.0.0.1:9100）
+cd workbench && npm run dev   # 2. 起 vite dev（代理 /api 与 /preview → 9100）
+```
+
+也可以只起后端——服务末尾 mount 直出 `workbench/dist/`（生产同形态），访问
+`http://127.0.0.1:9100/` 即是 SPA；dist 未构建时前端路由裸 404，API 不受影响。
+
+**构建与提交纪律**：改前端后 `npm run build`（产 dist + 烙 `build-stamp.json`
+源 commit sha），**dist 提交进 git**（`.gitignore` 对 `dist/` 全局限配、
+`!workbench/dist/` 例外）——部署链 = CVM `git pull && systemctl restart tuanzii-gen`，
+CVM 不装 node、绝不现场构建。dist 只进服务伺服，不进 `/var/www/tuanzii` web 根。
+
+> stamp 的 `source_commit` 烙的是构建时 HEAD——「先构建后提交」流程下它比最终
+> 落地 commit 差一跳（自引用鸡蛋问题，无解也不必解）；对账时配 `built_at`
+> 按近似 sha 使用即可。
 
 ## 跑测试
 
 ```bash
-cd service && .venv/bin/python -m pytest tests/ -q
+cd service && .venv/bin/python -m pytest tests/ -q   # 96 个
+cd workbench && npm run test                          # 24 个 vitest（前端单测 seam）
 ```
 
 vendor 脚本回归（上游契约冒烟，见 `vendor/VENDOR.md`）：
@@ -43,27 +75,33 @@ cd service && node --test vendor/validate-course.test.mjs
 | 端点 | 鉴权 | 说明 |
 |---|---|---|
 | `GET /health` | 公开 | 探活 |
-| `GET /process/{task_id}` | 壳公开（数据全在 API 护门后） | 实时过程页（B 单流时间线 + C 章节泳道混搭） |
+| `GET /{任意前端路由}` | 公开 | workbench SPA：`/`、`/login`、`/process/{id}`、`/course/new`、`/review/{id}`、`/gate/{id}` 等一律回退 `dist/index.html`；dist 资产命中直出（`SPAStaticFiles`，未知 `/api`·`/preview`·`/health` 排除保 JSON 404） |
+| `GET /preview/{task_id}/{file_path}` | 公开 | 生成课预览（发布前创作者视角）：直出工作区渲染产物，白名单只放学生可见面（index/lessons/reference/assets，与 build.py 净化语义一致） |
+| `POST /api/auth/login` | 公开 | 账号密码登录：代理 tuanzi-server-base 换 access token（凭证错 401 / 服务不可达 502） |
+| `POST /api/auth/dev-token` | 公开（仅 DEV_LOGIN=1） | 本地开发直签 access token（sub=chief，24h）；未配置 404 |
 | `GET /api/me` | Bearer access token | 回显 sub，兼作鉴权链路自检 |
+| `GET /api/tasks` | Bearer access token | 全部任务列表（任务页表格数据源：id/状态/gate_mode/创建时间） |
 | `GET /api/tasks/{id}/events` | Bearer access token | 回放 JSON：任务状态 + 按 seq 保序全量事件 |
 | `GET /api/tasks/{id}/events/stream` | Bearer access token | SSE 实时流：历史 → 增量 → 终态推 `end` 关流（空闲发 `: ping` 心跳保活） |
 | `GET /api/tasks/{id}/questions` | Bearer access token | 提问列表 + 当前 open 挂起项 |
 | `POST /api/tasks/{id}/questions/{qid}/answer` | Bearer access token | 站长答题：唤醒挂起的会话（updated_input 注入恢复） |
 | `POST /api/demo/ask-session` | Bearer access token | 演示：起必触发提问的测试会话（重复起 409） |
-| `GET /course/new` | 壳公开 | 开课表单页（19 号票） |
 | `POST /api/tasks/draft` | Bearer access token | 表单提交：建任务 + 后台 SDK 收敛 MISSION/SPEC 草案 |
 | `GET /api/tasks/{id}/draft` | Bearer access token | 回显草案（收敛完成前为空） |
 | `PUT /api/tasks/{id}/draft` | Bearer access token | 在线编辑草案（收敛中/锁定后 409） |
 | `POST /api/tasks/{id}/lock` | Bearer access token | 锁定任务定义（gate_mode 落库，返回过程页地址） |
-| `GET /review/{id}` | 壳公开 | 批次验收页（21 号票） |
 | `GET /api/tasks/{id}/batches` | Bearer access token | 批次报告：各批质检/章节/NOTES 尾部 |
 | `POST /api/tasks/{id}/batches/approve` | Bearer access token | 放行当前批：deferred → 续跑（全批完成落 generated） |
 | `POST /api/tasks/{id}/batches/reject` | Bearer access token | 打回当前批：评语写 NOTES.md + checkpoint 回退 + 重做 |
-| `GET /gate/{id}` | 壳公开 | 发布闸门页（22 号票） |
 | `POST /api/tasks/{id}/gate/scan` | Bearer access token | 两段式披露扫描（硬规则同步 + agent 复核后台）+ 强制 manual-review |
 | `GET /api/tasks/{id}/gate` | Bearer access token | 闸门报告：命中清单 + 裁决进度 + agent 复核意见 |
 | `POST /api/tasks/{id}/gate/decide` | Bearer access token | 命中逐条裁决（fix/remove/waive，豁免必须留证） |
 | `POST /api/tasks/{id}/gate/pass` | Bearer access token | 放行：全部裁决完 → course.json status=approved（23 票发布消费） |
+| `POST /api/tasks/{id}/publish` | Bearer access token | 发布生成课：限 gated 状态（闸门放行后）→ 工作区白名单转正 courses/<slug>/ → 发布原语 → 任务落 published |
+| `POST /api/publish/{slug}` | Bearer access token | 通用发布口：手写课（源已在 courses/）同入口发布；未配置 SERVICE_WEB_ROOT/SERVICE_GIT_REMOTE 时 409（保险丝） |
+| `GET /api/courses` | Bearer access token | 门户课程列表（首页课程 tab）：已发布 web 根 courses.json 优先，回落仓库根构建产物；透传 PORTAL_BASE_URL |
+| `GET /api/settings/prompts` | Bearer access token | Agent 提示词列表：生效值 + 代码默认 + 覆盖状态 + 必需占位符（Agent 设置页数据源） |
+| `PUT /api/settings/prompts/{name}` | Bearer access token | 覆盖/恢复某条提示词：value 非空字符串落覆盖（settings 表），null 恢复默认 |
 
 > 新端点一律注册到 `app/main.py` 的 `protected` 路由器（默认带 JWT 依赖）；
 > 开公开端点必须站长明确同意，不要直接挂到 app 上。
