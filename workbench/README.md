@@ -1,8 +1,7 @@
 # workbench —— 站长控制台 SPA
 
 「团子课堂」生成服务的站长操作台面：Vue 3 + Vite + TypeScript + naive-ui（无 Pinia）。
-2026-08 重建取代旧页面壳（定稿方案见 [docs/workbench-rebuild-plan.md](../docs/workbench-rebuild-plan.md)，
-施工档案见 [issues/](../issues/) 0008–0018）。
+2026-08 重建取代旧页面壳。
 
 ## 常用命令
 

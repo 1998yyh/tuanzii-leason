@@ -186,11 +186,9 @@ courses.json（根目录，生成物）→ dist/（净化产物）→ 发布原�
 - `service/README.md` —— 服务端点表、环境变量、已知限制（改端点/环境变量时同步）
 - `workbench/README.md` —— 控制台命令、构建部署纪律、关键设计指针（改前端工程结构/纪律时同步）
 - `CONTEXT.md` —— 领域语言表（新术语/术语义变时同步）
-- `docs/` —— 设计文档区（索引在 `docs/README.md`）：`adr/` 是**生效中**的架构决策，改对应代码前先读；`workbench-rebuild-plan.md` 与 `research/` 为已落地留档
-- `issues/` —— wayfinder 工单档案（索引在 `issues/README.md`）：workbench 重建 18 票全 closed，仅历史追溯；新工作另起票
+- `docs/` —— 设计文档区（索引在 `docs/README.md`）：`adr/` 是**生效中**的架构决策，改对应代码前先读
 - `service/vendor/VENDOR.md` —— vendor 版本凭据与同步流程（同步上游时更新 sha256 + 快照核对记录）
-- `HANDOFF.md` —— **已退役**（文首有退役头），记录的配色（青绿 #2dd4bf）与 rsync 部署均已被取代，仅作决策历史参考
 
 ---
-**版本**: v2.2
-**最后更新**: 2026-08-24
+**版本**: v2.3
+**最后更新**: 2026-08-26
