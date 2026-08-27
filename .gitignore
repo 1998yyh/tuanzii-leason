@@ -37,3 +37,7 @@ service/gen.db
 
 # 开课任务工作区（SDK 会话 cwd，运行时生成）
 service/workspaces/
+
+# 根目录级防护：cwd 误在仓库根起服务时漏出的状态库与工作区（正确产物在 service/ 下）
+/gen.db
+/workspaces/

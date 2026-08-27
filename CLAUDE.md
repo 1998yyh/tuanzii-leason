@@ -12,6 +12,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 可执行命令
 
+一键双开（仓库根，后端 + 前端同时起，Ctrl+C 一起停）：
+
+```bash
+./dev.sh    # = service/dev.sh(9100 后台) + workbench vite dev(5173 前台)；后端秒挂则不起前端
+```
+
 门户区（仓库根）：
 
 ```bash
