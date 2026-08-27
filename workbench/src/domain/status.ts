@@ -19,6 +19,7 @@ export const STATUS_META: Record<string, StatusMeta> = {
   published: { label: '已发布上线', tone: 'done', links: ['process', 'preview'] },
   needs_human: { label: '转人工介入', tone: 'bad', links: ['process'] },
   failed: { label: '失败', tone: 'bad', links: ['process'] },
+  deleted: { label: '回收站', tone: 'bad', links: [] },
   running: { label: '会话进行中', tone: 'running', links: ['process'] },
   completed: { label: '完成', tone: 'done', links: ['process'] },
 }

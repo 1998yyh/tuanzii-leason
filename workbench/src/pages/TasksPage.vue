@@ -1,21 +1,16 @@
 <script setup lang="ts">
-// 📋 任务页：高密度表格（替代旧壳卡片堆）——状态 Tab 过滤 + 关键词搜索 + 操作列按状态直达
-// 功能清单来源：旧壳 home 任务 tab（STATUS_META / 倒序 / 链接规则）；表格化形态经 0006 原型站长验收
-import { computed, h, onMounted, ref } from 'vue'
+// 📋 任务页：筛选、回收站切换与动作后的路由编排；表格展示拆到 components/tasks。
+import { computed, shallowRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { NDataTable, NInput, NTab, NTag, NTabs } from 'naive-ui'
-import type { DataTableColumns } from 'naive-ui'
-import { fetchTasks, type TaskItem } from '../api/tasks'
-import { LINK_NAMES, linkTarget, statusMeta, type BadgeTone } from '../domain/status'
-import { tokens } from '../theme/tokens'
-import { errorText } from '../auth/fetch'
+import { NInput, NTab, NTabs } from 'naive-ui'
+import TaskTable from '../components/tasks/TaskTable.vue'
+import { statusMeta } from '../domain/status'
+import { useTaskList } from '../tasks/useTaskList'
 
 const router = useRouter()
-const tasks = ref<TaskItem[]>([])
-const loading = ref(true)
-const error = ref('')
-const tab = ref('all')
-const keyword = ref('')
+const { tasks, loading, error, activeTaskId, load, runAction } = useTaskList()
+const tab = shallowRef('all')
+const keyword = shallowRef('')
 
 // 状态分组 Tab（十二态按徽章调性归四组 + 全部）
 const GROUP_TABS = [
@@ -23,33 +18,19 @@ const GROUP_TABS = [
   { key: 'deferred', label: '待站长办' },
   { key: 'done', label: '已就绪' },
   { key: 'bad', label: '异常' },
+  { key: 'trash', label: '回收站' },
 ] as const
 
-const TONE_COLOR: Record<BadgeTone, string> = {
-  running: tokens.accent,
-  deferred: tokens.warn,
-  done: tokens.ok,
-  bad: tokens.bad,
-}
-
-onMounted(load)
-
-async function load(): Promise<void> {
-  loading.value = true
-  error.value = ''
-  try {
-    // 旧壳语义：倒序展示，新任务在前
-    tasks.value = (await fetchTasks()).slice().reverse()
-  } catch (e) {
-    const msg = errorText(e)
-    if (msg) error.value = msg
-  } finally {
-    loading.value = false
-  }
-}
+watch(
+  tab,
+  (selected) => void load(selected === 'trash'),
+  { immediate: true },
+)
 
 const filtered = computed(() =>
   tasks.value.filter((t) => {
+    if (tab.value === 'trash') return t.status === 'deleted'
+    if (t.status === 'deleted') return false
     if (tab.value !== 'all' && statusMeta(t.status).tone !== tab.value) return false
     const kw = keyword.value.trim()
     if (kw && !t.id.includes(kw)) return false
@@ -57,76 +38,28 @@ const filtered = computed(() =>
   }),
 )
 
-function formatTime(raw?: string | null): string {
-  if (!raw) return ''
-  // SQLite 时间戳截短到分钟（表格密度优先）
-  return raw.replace('T', ' ').slice(0, 16)
+async function refresh(): Promise<void> {
+  await load(tab.value === 'trash')
 }
 
-const columns: DataTableColumns<TaskItem> = [
-  {
-    title: '状态',
-    key: 'status',
-    width: 170,
-    render: (row) => {
-      const meta = statusMeta(row.status)
-      const color = TONE_COLOR[meta.tone]
-      return h(
-        NTag,
-        { size: 'small', round: true, bordered: true, style: `color:${color};border-color:${color}66;` },
-        () => meta.label,
-      )
-    },
-  },
-  {
-    title: '任务',
-    key: 'id',
-    render: (row) =>
-      h('span', { style: `font-family:${tokens.fontMono};font-size:12.5px;` }, row.id),
-  },
-  {
-    title: '模式',
-    key: 'gate_mode',
-    width: 90,
-    render: (row) =>
-      h('span', { style: `color:${tokens.muted};font-size:12.5px;` }, row.gate_mode ?? ''),
-  },
-  {
-    title: '创建',
-    key: 'created_at',
-    width: 110,
-    render: (row) =>
-      h('span', { style: `color:${tokens.muted};font-size:12.5px;` }, formatTime(row.created_at)),
-  },
-  {
-    title: '操作',
-    key: 'links',
-    width: 230,
-    render: (row) =>
-      h(
-        'div',
-        { style: 'display:flex;gap:12px;flex-wrap:wrap;' },
-        statusMeta(row.status).links.map((kind) => {
-          const { to, external } = linkTarget(kind, row.id)
-          return h(
-            'a',
-            {
-              href: to,
-              target: external ? '_blank' : undefined,
-              rel: external ? 'noopener' : undefined,
-              style: `color:${tokens.accent};font-size:12.5px;text-decoration:none;`,
-              onClick: (e: MouseEvent) => {
-                if (external) return // 外链放行浏览器默认（新窗口）
-                e.preventDefault()
-                void router.push(to)
-              },
-            },
-            `${LINK_NAMES[kind] ?? kind} →`,
-          )
-        }),
-      ),
-  },
-]
+async function onRetry(taskId: string): Promise<void> {
+  const result = await runAction(taskId, 'retry')
+  if (!result) return
+  await refresh()
+  if (result.action === 'draft' && result.form_url) {
+    await router.push(result.form_url)
+  } else if (result.process_url) {
+    await router.push(result.process_url)
+  }
+}
+
+async function onTrash(taskId: string): Promise<void> {
+  if (await runAction(taskId, 'trash')) await refresh()
+}
+
+async function onRestore(taskId: string): Promise<void> {
+  if (await runAction(taskId, 'restore')) await refresh()
+}
 </script>
 
 <template>
@@ -146,18 +79,17 @@ const columns: DataTableColumns<TaskItem> = [
     </div>
 
     <div v-if="error" class="empty">{{ error }}</div>
-    <n-data-table
+    <TaskTable
       v-else
-      :columns="columns"
-      :data="filtered"
+      :tasks="filtered"
       :loading="loading"
-      size="small"
-      striped
-      :single-line="false"
-      max-height="calc(100vh - 170px)"
+      :active-task-id="activeTaskId"
+      @retry="onRetry"
+      @trash="onTrash"
+      @restore="onRestore"
     />
     <div v-if="!loading && !error && filtered.length === 0" class="empty">
-      还没有任务——去「✚ 新建课程」开一门课。
+      {{ tab === 'trash' ? '回收站为空。' : '还没有任务——去「✚ 新建课程」开一门课。' }}
     </div>
   </div>
 </template>

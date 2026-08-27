@@ -3,8 +3,10 @@
 // 契约：PUT /api/settings/prompts/{name} {value}；value=null 即恢复默认（同端点两语义）
 import { onMounted, ref } from 'vue'
 import { NButton, NCard, NInput, NPopconfirm, NTag } from 'naive-ui'
+import RuntimeConfigCard from '../components/settings/RuntimeConfigCard.vue'
 import { fetchPrompts, putPrompt, type PromptItem } from '../api/settings'
 import { errorText } from '../auth/fetch'
+import { useRuntimeConfig } from '../settings/useRuntimeConfig'
 
 const prompts = ref<PromptItem[]>([])
 // 编辑缓冲：name → 当前文本（与 cards 解耦，保存失败不丢输入）
@@ -12,10 +14,14 @@ const drafts = ref<Record<string, string>>({})
 const hints = ref<Record<string, string>>({})
 const loading = ref(true)
 const error = ref('')
+const runtime = useRuntimeConfig()
 
-onMounted(load)
+onMounted(() => {
+  void loadPrompts()
+  void runtime.load()
+})
 
-async function load(): Promise<void> {
+async function loadPrompts(): Promise<void> {
   loading.value = true
   error.value = ''
   try {
@@ -34,7 +40,7 @@ async function save(name: string): Promise<void> {
   hints.value[name] = ''
   try {
     await putPrompt(name, drafts.value[name] ?? '')
-    await load()
+    await loadPrompts()
     hints.value[name] = '已保存 ✓'
   } catch (e) {
     const msg = errorText(e)
@@ -46,7 +52,7 @@ async function reset(name: string): Promise<void> {
   hints.value[name] = ''
   try {
     await putPrompt(name, null)
-    await load()
+    await loadPrompts()
     hints.value[name] = '已恢复默认 ✓'
   } catch (e) {
     const msg = errorText(e)
@@ -57,6 +63,18 @@ async function reset(name: string): Promise<void> {
 
 <template>
   <div class="settings-page">
+    <RuntimeConfigCard
+      v-if="runtime.config.value"
+      :config="runtime.config.value"
+      :saving="runtime.saving.value"
+      :message="runtime.message.value"
+      @save="runtime.save"
+      @clear-api-key="(form) => runtime.save(form, true)"
+    />
+    <n-card v-else class="runtime-card" size="small">
+      <div v-if="runtime.loading.value" class="empty">加载连接配置…</div>
+      <div v-else class="empty">{{ runtime.error.value || '连接配置暂不可用。' }}</div>
+    </n-card>
     <p class="tip">
       改的是 agent 生产提示词，保存即刻生效（下次会话起用）；占位符必须原样保留，删了渲染翻车自动回落默认模板。
     </p>
@@ -104,6 +122,9 @@ async function reset(name: string): Promise<void> {
   margin: 0 0 12px;
 }
 .pcard {
+  margin-bottom: 14px;
+}
+.runtime-card {
   margin-bottom: 14px;
 }
 .phead {

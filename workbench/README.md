@@ -22,7 +22,8 @@ src/
 ├── theme/      # tokens.ts：Guardnet token 单源，两路消费（naive overrides + CSS 变量）
 ├── domain/     # 领域类型与状态展示映射（终态词表以服务端 TERMINAL_STATUSES 为准，前端不自带）
 ├── pages/      # 八页：Login + 一级四（课程/任务/新建/设置）+ 详情三（过程/验收/闸门）
-├── components/ # 共享组件
+├── tasks/      # useTaskList：任务读取、重试、回收与恢复的状态/副作用
+├── components/ # 共享组件（含 tasks/ 任务表与单行操作）
 └── router.ts   # 九条路由 + 通配重定向
 ```
 
@@ -40,3 +41,4 @@ src/
 - 服务端验签不比对 sub 是知情决策，别当 bug 修——[docs/adr/0002](../docs/adr/0002-verify-without-sub-comparison.md)
 - `next` 回跳只接受 `/` 开头且非 `//` 的站内路径（防开放重定向）
 - Guardnet 视觉 token 与门户同名同值——改 token 要同步 `portal.css` 与 `courses/*/assets/course.css`
+- 失败任务采用分阶段重试：草案失败新建关联尝试，锁定后失败从 checkpoint 续跑；终态任务可移入七天回收站并恢复
