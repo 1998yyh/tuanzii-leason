@@ -17,7 +17,8 @@
 | 变量 | 说明 |
 |---|---|
 | `JWT_SECRET` | **必填**，与 tuanzi-server-base 共享的 HS256 签名密钥；缺失服务拒绝启动 |
-| `ANTHROPIC_API_KEY` | **Agent SDK 凭证**（按量计费，按 2026-02 条款合规路线）；缺失时 demo/生成会话清晰报错 |
+| `ANTHROPIC_API_KEY` | Agent SDK 凭证的部署默认值；也可由控制台「Agent 连接配置」保存的加密页面配置覆盖 |
+| `RUNTIME_CONFIG_ENCRYPTION_KEY` | 控制台保存 API Key 时的 **Fernet 加密主密钥**（URL-safe Base64）；仅放 `/etc/tuanzii-gen.env` 且 `chmod 600`，绝不经页面返回。生成：`.venv/bin/python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'` |
 | `TUANZI_AUTH_BASE` | 登录代理目标（tuanzi-server-base 地址，**不带尾斜杠**，注意其有全局 `/api` 前缀）；缺省 `http://127.0.0.1:3000` |
 | `DEV_LOGIN` | 仅本地开发：`=1` 时开放 `POST /api/auth/dev-token` 直签通道（sub=chief，24h）；**生产不配，配了等于开直签后门** |
 | `DEMO_BASE_URL` / `DEMO_MODEL` | 可选，兼容端点演示场景（如 `https://api.deepseek.com/anthropic` + `deepseek-chat`）；不设则直连 Anthropic |
@@ -80,13 +81,16 @@ cd service && node --test vendor/validate-course.test.mjs
 | `POST /api/auth/login` | 公开 | 账号密码登录：代理 tuanzi-server-base 换 access token（凭证错 401 / 服务不可达 502） |
 | `POST /api/auth/dev-token` | 公开（仅 DEV_LOGIN=1） | 本地开发直签 access token（sub=chief，24h）；未配置 404 |
 | `GET /api/me` | Bearer access token | 回显 sub，兼作鉴权链路自检 |
-| `GET /api/tasks` | Bearer access token | 全部任务列表（任务页表格数据源：id/状态/gate_mode/创建时间） |
+| `GET /api/tasks` | Bearer access token | 默认任务列表；`?include_deleted=true` 才附带回收站任务（含重试来源） |
 | `GET /api/tasks/{id}/events` | Bearer access token | 回放 JSON：任务状态 + 按 seq 保序全量事件 |
 | `GET /api/tasks/{id}/events/stream` | Bearer access token | SSE 实时流：历史 → 增量 → 终态推 `end` 关流（空闲发 `: ping` 心跳保活） |
 | `GET /api/tasks/{id}/questions` | Bearer access token | 提问列表 + 当前 open 挂起项 |
 | `POST /api/tasks/{id}/questions/{qid}/answer` | Bearer access token | 站长答题：唤醒挂起的会话（updated_input 注入恢复） |
 | `POST /api/demo/ask-session` | Bearer access token | 演示：起必触发提问的测试会话（重复起 409） |
 | `POST /api/tasks/draft` | Bearer access token | 表单提交：建任务 + 后台 SDK 收敛 MISSION/SPEC 草案 |
+| `POST /api/tasks/{id}/retry` | Bearer access token | 仅 failed：草案失败新建关联尝试；锁定后失败从原 checkpoint 续跑 |
+| `POST /api/tasks/{id}/trash` | Bearer access token | 仅终态：移入七天回收站，日志与工作区暂不删除 |
+| `POST /api/tasks/{id}/restore` | Bearer access token | 从回收站恢复到删除前状态 |
 | `GET /api/tasks/{id}/draft` | Bearer access token | 回显草案（收敛完成前为空） |
 | `PUT /api/tasks/{id}/draft` | Bearer access token | 在线编辑草案（收敛中/锁定后 409） |
 | `POST /api/tasks/{id}/lock` | Bearer access token | 锁定任务定义（gate_mode 落库，返回过程页地址） |
@@ -102,12 +106,17 @@ cd service && node --test vendor/validate-course.test.mjs
 | `GET /api/courses` | Bearer access token | 门户课程列表（首页课程 tab）：已发布 web 根 courses.json 优先，回落仓库根构建产物；透传 PORTAL_BASE_URL |
 | `GET /api/settings/prompts` | Bearer access token | Agent 提示词列表：生效值 + 代码默认 + 覆盖状态 + 必需占位符（Agent 设置页数据源） |
 | `PUT /api/settings/prompts/{name}` | Bearer access token | 覆盖/恢复某条提示词：value 非空字符串落覆盖（settings 表），null 恢复默认 |
+| `GET /api/settings/runtime` | Bearer access token | Agent 连接配置：只返回 API Key 状态/掩码与有效路由，绝不返回明文 |
+| `PUT /api/settings/runtime` | Bearer access token | 保存 API Key（Fernet 密文）与兼容端点/模型；密钥字段可省略以保留，`clear_api_key=true` 移除页面覆盖；仅影响后续新会话 |
 
 > 新端点一律注册到 `app/main.py` 的 `protected` 路由器（默认带 JWT 依赖）；
 > 开公开端点必须站长明确同意，不要直接挂到 app 上。
 >
 > 事件 payload 约定：`ch`（章号）与 `phase`（六阶段之一）是过程页泳道的消费字段，
 > 生成侧（20/21 号票）写入事件时带上。
+>
+> 回收站清理由服务启动与任务列表读取触发：删除满七天后，只清理确认位于
+> `workspaces/` 受管根目录内的工作区及其任务记录；已发布课程目录不受影响。
 
 ## 生产部署（24 号票）
 

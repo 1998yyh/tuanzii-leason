@@ -8,7 +8,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import uuid
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
@@ -23,6 +25,13 @@ from app.driver import DriverError, SessionDriver, build_answer_map  # noqa: F40
 from app.events import EventKind, GenEvent
 from app.prompts import PROMPT_DEFAULTS, PROMPT_META, get_prompt, render_prompt
 from app.questions import QuestionBroker
+from app.runtime_config import (
+    RuntimeConfigError,
+    RuntimeConfigUpdate,
+    get_runtime_config,
+    public_runtime_config,
+    update_runtime_config,
+)
 from app.store import DEFAULT_DB_PATH, EventStore
 from app.supervisor import hold_background, scan_and_dispatch
 
@@ -85,6 +94,7 @@ class SPAStaticFiles(StaticFiles):
 TERMINAL_STATUSES = {
     "session_done",
     "completed",
+    "deleted",
     "failed",
     "deferred",
     "locked",
@@ -93,6 +103,7 @@ TERMINAL_STATUSES = {
 }
 # SSE 轮询间隔（秒）：单进程自用，0.5s 的推流延迟足够「实时」
 SSE_POLL_SECONDS = 0.5
+TRASH_RETENTION = timedelta(days=7)
 
 
 def require_access_token(request: Request) -> str:
@@ -105,6 +116,67 @@ def require_access_token(request: Request) -> str:
         return verify_access_token(token, get_jwt_secret())
     except TokenRejected as e:
         raise HTTPException(status_code=401, detail=str(e)) from e
+
+
+def ensure_draft_files_ready(workspace: Path) -> None:
+    """确认任务定义草案两件套已由 Agent 写出非空内容。
+
+    草案会话的 ResultMessage 只代表 SDK 结束，不能据此推断 Agent 已按约定落盘。
+    """
+    docs = workspace / WORKSPACE_DOCS
+    missing = [
+        filename
+        for filename in (MISSION_FILE, SPEC_FILE)
+        if not (docs / filename).is_file()
+        or not (docs / filename).read_text(encoding="utf-8").strip()
+    ]
+    if missing:
+        raise ValueError(f"草案生成不完整，缺少非空文件：{', '.join(missing)}")
+
+
+def has_complete_draft_files(workspace: Path | None) -> bool:
+    """仅供状态机分流：完整草案才允许走锁定后续跑，而不是新草案尝试。"""
+    if workspace is None:
+        return False
+    try:
+        ensure_draft_files_ready(workspace)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def purge_expired_deleted_tasks(
+    store: EventStore,
+    *,
+    workspace_root: Path = WORKSPACES_DIR,
+    now: datetime | None = None,
+) -> list[str]:
+    """清理过期回收站：只允许删除受管工作区，异常路径留下待人工处理。
+
+    SQLite 的 datetime('now') 是 UTC 无时区字符串；cutoff 同样规范化后比较。
+    该函数只在启动与读取任务列表时触发，避免在长会话中引入定时器副作用。
+    """
+    instant = now or datetime.now(UTC)
+    cutoff = (instant - TRASH_RETENTION).astimezone(UTC).replace(tzinfo=None)
+    root = workspace_root.resolve()
+    purged: list[str] = []
+    for task in store.list_deleted_before(cutoff.strftime("%Y-%m-%d %H:%M:%S")):
+        raw_workspace = task.get("workspace")
+        if raw_workspace:
+            workspace = Path(raw_workspace).resolve()
+            try:
+                workspace.relative_to(root)
+            except ValueError:
+                print(f"⚠️ 跳过回收站任务 {task['id']}：工作区不在受管根目录内")
+                continue
+            if workspace == root:
+                print(f"⚠️ 跳过回收站任务 {task['id']}：拒绝删除工作区根目录")
+                continue
+            if workspace.exists():
+                shutil.rmtree(workspace)
+        store.permanently_delete_task(task["id"])
+        purged.append(task["id"])
+    return purged
 
 
 def create_app(
@@ -228,11 +300,14 @@ def create_app(
         return {"sub": sub}
 
     @protected.get("/api/tasks")
-    def list_all_tasks() -> dict:
-        """全部任务列表（首页消费；状态徽标与入口路由的前端依据）。"""
+    def list_all_tasks(include_deleted: bool = False) -> dict:
+        """任务列表：默认排除回收站；显式请求时才附带 deleted 任务。"""
+        purge_expired_deleted_tasks(store)
         statuses = tuple(
             TERMINAL_STATUSES | {"drafting", "locked", "generating", "running"}
         )
+        if not include_deleted:
+            statuses = tuple(status for status in statuses if status != "deleted")
         seen: dict[str, dict] = {}
         for t in store.list_tasks(statuses=statuses):
             seen[t["id"]] = t
@@ -243,6 +318,9 @@ def create_app(
                     "status": t["status"],
                     "gate_mode": t.get("gate_mode"),
                     "created_at": t.get("created_at"),
+                    "retry_of": t.get("retry_of"),
+                    "deleted_at": t.get("deleted_at"),
+                    "can_trash": t["status"] in TERMINAL_STATUSES and t["status"] != "deleted",
                 }
                 for t in seen.values()
             ]
@@ -283,6 +361,40 @@ def create_app(
             )
         store.set_setting(f"prompt:{name}", value)
         return {"name": name, "overridden": True, "value": value}
+
+    @protected.get("/api/settings/runtime")
+    def get_agent_runtime() -> dict:
+        """页面运行时连接配置：只返回密钥状态/掩码，绝不回传明文。"""
+        try:
+            return public_runtime_config(get_runtime_config(store))
+        except RuntimeConfigError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @protected.put("/api/settings/runtime")
+    def put_agent_runtime(body: dict) -> dict:
+        """保存新会话的连接配置；API Key 可省略以保留既有加密值。"""
+        api_key = body.get("api_key")
+        has_api_key = "api_key" in body
+        clear_api_key = body.get("clear_api_key", False)
+        if not isinstance(clear_api_key, bool):
+            raise HTTPException(status_code=422, detail="clear_api_key 必须是布尔值")
+        if has_api_key and (not isinstance(api_key, str) or not api_key.strip()):
+            raise HTTPException(status_code=422, detail="api_key 必须是非空字符串")
+        if has_api_key and clear_api_key:
+            raise HTTPException(status_code=422, detail="api_key 与 clear_api_key 不能同时提交")
+        try:
+            config = update_runtime_config(
+                store,
+                RuntimeConfigUpdate(
+                    base_url=body.get("base_url"),
+                    model=body.get("model"),
+                    api_key=api_key if has_api_key else None,
+                    replace_api_key=has_api_key or clear_api_key,
+                ),
+            )
+            return public_runtime_config(config)
+        except RuntimeConfigError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @protected.get("/api/courses")
     def list_portal_courses() -> dict:
@@ -404,19 +516,20 @@ def create_app(
     # ---- 开课表单与任务定义锁定（19 号票） ----
 
     def _make_draft_driver(request: Request):
-        """开课收敛会话的 driver：环境凭证 + 可选兼容端点。"""
-        import os
-
+        """每次创建新会话时抓取当前运行时配置，运行中任务保留自己的快照。"""
+        try:
+            config = get_runtime_config(store)
+        except RuntimeConfigError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         return SessionDriver(
             store=store,
             broker=request.app.state.broker,
-            base_url=os.environ.get("DEMO_BASE_URL") or None,
-            model=os.environ.get("DEMO_MODEL") or None,
+            api_key=config.api_key,
+            base_url=config.base_url,
+            model=config.model,
         )
 
-    @protected.post("/api/tasks/draft")
-    async def create_draft(body: dict, request: Request) -> dict:
-        """开课表单提交：建任务 + 后台 SDK 会话把表单收敛成 MISSION/SPEC 草案。"""
+    def _validate_draft_form(body: dict) -> None:
         missing = [k for k in REQUIRED_FORM_KEYS if not body.get(k)]
         if missing:
             raise HTTPException(status_code=422, detail=f"缺少必填要素：{', '.join(missing)}")
@@ -424,13 +537,19 @@ def create_app(
             raise HTTPException(
                 status_code=422, detail=f"gate_mode 只能是 {'/'.join(VALID_GATE_MODES)}"
             )
+
+    def _start_draft_task(
+        body: dict, request: Request, *, retry_of: str | None = None
+    ) -> str:
+        """创建一条全新草案尝试；重试绝不覆盖来源任务的事件与工作区。"""
+        _validate_draft_form(body)
         task_id = f"course-{uuid.uuid4().hex[:8]}"
         driver = _make_draft_driver(request)
         workspace = driver.prepare_workspace(WORKSPACES_DIR / task_id)
         # 草案目录预建 + 绝对路径进 prompt（锚点钉死，agent 没有自由裁量权）
         docs_dir = workspace.resolve() / WORKSPACE_DOCS
         docs_dir.mkdir(parents=True, exist_ok=True)
-        store.create_task(task_id, slug=task_id)
+        store.create_task(task_id, slug=task_id, form_data=body, retry_of=retry_of)
         store.update_task(
             task_id,
             status="drafting",
@@ -448,14 +567,106 @@ def create_app(
             try:
                 await driver.run_session(
                     task_id, store.get_task(task_id)["prompt"], cwd=workspace,
-                    max_turns=24, max_budget_usd=1.0,
+                    max_turns=24, max_budget_usd=1.0, completion_status=None,
                 )
+                ensure_draft_files_ready(workspace)
+                store.update_task(task_id, status="session_done")
             except Exception:
                 store.update_task(task_id, status="failed")
 
         bg = asyncio.create_task(run())
         hold_background(bg)
+        return task_id
+
+    def _start_course_generation(
+        task_id: str,
+        *,
+        driver: SessionDriver,
+        workspace: Path,
+        plan_first: bool,
+    ) -> None:
+        """锁定后首次点火或失败续跑的共同入口；已有 course.json 时保留 checkpoint。"""
+        from app.batch_loop import resume_generation
+
+        async def run() -> None:
+            try:
+                if plan_first:
+                    await driver.run_session(
+                        task_id,
+                        render_prompt(store, "PLAN_PROMPT", ws=workspace),
+                        cwd=workspace,
+                    )
+                if not await resume_generation(task_id, store=store, driver=driver):
+                    raise RuntimeError("规划会话未产出可用章列表")
+            except Exception as e:
+                print(f"❌ 任务 {task_id} 生成循环失败：{e}")
+                store.update_task(task_id, status="failed")
+
+        hold_background(asyncio.create_task(run()))
+
+    @protected.post("/api/tasks/draft")
+    async def create_draft(body: dict, request: Request) -> dict:
+        """开课表单提交：建任务 + 后台 SDK 会话把表单收敛成 MISSION/SPEC 草案。"""
+        task_id = _start_draft_task(body, request)
         return {"task_id": task_id, "process_url": f"/process/{task_id}"}
+
+    @protected.post("/api/tasks/{task_id}/retry")
+    async def retry_failed_task(task_id: str, request: Request) -> dict:
+        """失败任务分阶段重试：草案失败新建尝试，锁定后失败从 checkpoint 续跑。"""
+        task = store.get_task(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        if task["status"] != "failed":
+            raise HTTPException(status_code=409, detail="只有失败任务可以重试")
+        workspace = Path(task["workspace"]) if task.get("workspace") else None
+        if not has_complete_draft_files(workspace):
+            form_data = task.get("form_data")
+            if not isinstance(form_data, dict):
+                raise HTTPException(
+                    status_code=409,
+                    detail="该历史任务未保存原始表单，无法自动重试，请新建课程",
+                )
+            retry_id = _start_draft_task(form_data, request, retry_of=task_id)
+            return {
+                "task_id": retry_id,
+                "action": "draft",
+                "process_url": f"/process/{retry_id}",
+                "form_url": f"/course/new?task={retry_id}",
+            }
+
+        assert workspace is not None  # has_complete_draft_files 已证明其存在
+        store.update_task(task_id, status="generating")
+        _start_course_generation(
+            task_id,
+            driver=_make_draft_driver(request),
+            workspace=workspace,
+            plan_first=not (workspace / "course.json").is_file(),
+        )
+        return {"task_id": task_id, "action": "resume", "process_url": f"/process/{task_id}"}
+
+    @protected.post("/api/tasks/{task_id}/trash")
+    def trash_task(task_id: str) -> dict:
+        """把终态任务移入七天回收站；运行中任务拒绝删除以防孤儿会话。"""
+        task = store.get_task(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        if task["status"] == "deleted":
+            raise HTTPException(status_code=409, detail="任务已在回收站")
+        if task["status"] not in TERMINAL_STATUSES:
+            raise HTTPException(status_code=409, detail="运行中任务不可删除")
+        store.trash_task(task_id)
+        return {"status": "deleted"}
+
+    @protected.post("/api/tasks/{task_id}/restore")
+    def restore_task(task_id: str) -> dict:
+        """从回收站恢复任务与其原状态；工作区和日志在回收期内始终保留。"""
+        task = store.get_task(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        restored = store.restore_task(task_id)
+        if restored is None:
+            raise HTTPException(status_code=409, detail="任务不在回收站")
+        return {"status": restored["status"]}
 
     def _read_draft_files(workspace: Path) -> dict:
         """读草案两件套（skill 布局在 workspace/ 子目录；缺文件给空串）。"""
@@ -524,29 +735,13 @@ def create_app(
         # 决定批间是否挂起——点火入口不分模式，21 号票漏接的 batch 首次点火）。
         # generating 在此同步置位：防二次 lock 双跑，且规划会话期间 SSE 不因
         # locked 被当终态关流。
-        from app.batch_loop import resume_generation
-
         store.update_task(task_id, status="generating")
 
         driver = _make_draft_driver(request)
         ws = Path(task["workspace"])
-
-        async def run() -> None:
-            try:
-                # 规划会话产 course.json（章列表唯一来源），再进批次循环
-                #（循环重入复用崩溃续跑同一条路径，解析兜底在那边统一处理）
-                await driver.run_session(
-                    task_id, render_prompt(store, "PLAN_PROMPT", ws=ws), cwd=ws
-                )
-                if not await resume_generation(
-                    task_id, store=store, driver=driver
-                ):
-                    raise RuntimeError("规划会话未产出可用章列表")
-            except Exception as e:
-                print(f"❌ 任务 {task_id} 生成循环失败：{e}")
-                store.update_task(task_id, status="failed")
-
-        hold_background(asyncio.create_task(run()))
+        _start_course_generation(
+            task_id, driver=driver, workspace=ws, plan_first=True
+        )
         return {
             "status": "locked",
             "gate_mode": gate_mode,
@@ -925,7 +1120,8 @@ def create_app(
 
     @app.on_event("startup")
     async def resume_unfinished() -> None:
-        """启动扫描：崩溃/重启遗留的 running 任务凭 session_id 自动 resume 续命。"""
+        """启动时清理过期回收站，并恢复崩溃前未完成的会话。"""
+        purge_expired_deleted_tasks(store)
         driver = SessionDriver(store=store, broker=app.state.broker)
         resumed = await scan_and_dispatch(store, driver)
         if resumed:

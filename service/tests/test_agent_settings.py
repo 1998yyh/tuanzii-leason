@@ -9,6 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 
 from app.main import create_app
@@ -92,6 +93,58 @@ def test_prompts_api_requires_auth(client: TestClient):
     assert client.put(
         "/api/settings/prompts/PLAN_PROMPT", json={"value": "x"}
     ).status_code == 401
+
+
+def test_runtime_connection_config_masks_key_and_preserves_it_on_route_update(
+    client: TestClient, store: EventStore, monkeypatch: pytest.MonkeyPatch
+):
+    """连接设置只回传掩码；后续只改路由时不要求再次提交 API Key。"""
+    api_key = "sk-page-secret-value"
+    monkeypatch.setenv("RUNTIME_CONFIG_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+    saved = client.put(
+        "/api/settings/runtime",
+        headers=_auth(),
+        json={
+            "api_key": api_key,
+            "base_url": "https://compatible.example.com/anthropic",
+            "model": "claude-compatible-model",
+        },
+    )
+    assert saved.status_code == 200
+    assert saved.json()["api_key_configured"] is True
+    assert saved.json()["api_key_source"] == "page"
+    assert saved.json()["api_key_hint"].endswith("alue")
+    assert api_key not in saved.text
+    assert api_key not in (store.get_setting("runtime:api_key") or "")
+
+    updated = client.put(
+        "/api/settings/runtime",
+        headers=_auth(),
+        json={
+            "base_url": "https://another-compatible.example.com/anthropic",
+            "model": "another-model",
+        },
+    )
+    assert updated.status_code == 200
+    assert updated.json()["api_key_configured"] is True
+    assert updated.json()["base_url"] == "https://another-compatible.example.com/anthropic"
+
+
+def test_runtime_connection_config_rejects_incomplete_route(client: TestClient):
+    """兼容端点与模型不能各填一半，避免任务掉进不可用的 SDK 配置。"""
+    resp = client.put(
+        "/api/settings/runtime",
+        headers=_auth(),
+        json={"base_url": "https://compatible.example.com/anthropic", "model": None},
+    )
+    assert resp.status_code == 422
+
+
+def test_runtime_connection_config_requires_auth(client: TestClient):
+    assert client.get("/api/settings/runtime").status_code == 401
+    assert client.put("/api/settings/runtime", json={}).status_code == 401
 
 
 def test_render_prompt_falls_back_on_broken_override(store: EventStore):

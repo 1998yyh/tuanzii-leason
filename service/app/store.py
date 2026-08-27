@@ -22,9 +22,13 @@ CREATE TABLE IF NOT EXISTS tasks (
     session_id  TEXT,
     prompt      TEXT,          -- 开课指令（崩溃恢复 resume 时复用）
     workspace   TEXT,          -- 会话工作区路径（resume 续跑要在原 cwd 布线 skill）
+    form_json   TEXT,          -- 原始开课表单；草案失败时可新建关联重试任务
+    retry_of    TEXT,          -- 本任务重试自哪个旧任务（旧任务日志保持只读）
     gate_mode   TEXT,          -- 闸门模式：auto（全自动）/ batch（逐批验收，19 号票锁定）
     checkpoint  TEXT,          -- 批次 checkpoint（JSON：批号/已完成章）
     quality     TEXT,          -- 质检记录（JSON：各批各阶段结果）
+    deleted_at  TEXT,          -- 回收站时间（UTC SQLite timestamp）；满七天才允许物理清理
+    deleted_from_status TEXT,  -- 软删除前状态；恢复时原样回退
     created_at  TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -58,7 +62,17 @@ CREATE TABLE IF NOT EXISTS settings (
 DEFAULT_DB_PATH = Path("gen.db")
 
 # tasks 表的可迁移列（与上方 _SCHEMA 中 tasks 定义保持同步：加列两处一起改）
-TASKS_MIGRATABLE_COLUMNS = ("prompt", "workspace", "gate_mode", "checkpoint", "quality")
+TASKS_MIGRATABLE_COLUMNS = (
+    "prompt",
+    "workspace",
+    "form_json",
+    "retry_of",
+    "gate_mode",
+    "checkpoint",
+    "quality",
+    "deleted_at",
+    "deleted_from_status",
+)
 
 
 class EventStore:
@@ -111,12 +125,24 @@ class EventStore:
 
     # ---- 任务 ----
 
-    def create_task(self, task_id: str, *, slug: str) -> None:
+    def create_task(
+        self,
+        task_id: str,
+        *,
+        slug: str,
+        form_data: dict[str, Any] | None = None,
+        retry_of: str | None = None,
+    ) -> None:
         """建一条任务记录（幂等：重复建同 id 直接忽略）。"""
         with self._conn:
             self._conn.execute(
-                "INSERT OR IGNORE INTO tasks (id, slug) VALUES (?, ?)",
-                (task_id, slug),
+                "INSERT OR IGNORE INTO tasks (id, slug, form_json, retry_of) VALUES (?, ?, ?, ?)",
+                (
+                    task_id,
+                    slug,
+                    json.dumps(form_data, ensure_ascii=False) if form_data is not None else None,
+                    retry_of,
+                ),
             )
 
     def update_task(
@@ -174,14 +200,52 @@ class EventStore:
         ).fetchall()
         return [t for t in (self._task_row(r) for r in rows) if t]
 
+    def trash_task(self, task_id: str) -> bool:
+        """软删除终态任务：保留所有证据，恢复时回到删除前状态。"""
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE tasks SET status = 'deleted', deleted_at = datetime('now'), "
+                "deleted_from_status = status, updated_at = datetime('now') "
+                "WHERE id = ? AND status != 'deleted'",
+                (task_id,),
+            )
+            return cur.rowcount > 0
+
+    def restore_task(self, task_id: str) -> dict[str, Any] | None:
+        """从回收站恢复，按删除前状态回退；历史脏数据安全回退为 failed。"""
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE tasks SET status = COALESCE(NULLIF(deleted_from_status, ''), 'failed'), "
+                "deleted_at = NULL, deleted_from_status = NULL, updated_at = datetime('now') "
+                "WHERE id = ? AND status = 'deleted'",
+                (task_id,),
+            )
+        return self.get_task(task_id) if cur.rowcount > 0 else None
+
+    def list_deleted_before(self, cutoff: str) -> list[dict[str, Any]]:
+        """列出超过回收期的任务；物理删除前由调用者校验工作区路径。"""
+        rows = self._conn.execute(
+            "SELECT * FROM tasks WHERE status = 'deleted' AND deleted_at IS NOT NULL "
+            "AND deleted_at < ? ORDER BY deleted_at",
+            (cutoff,),
+        ).fetchall()
+        return [t for t in (self._task_row(r) for r in rows) if t]
+
+    def permanently_delete_task(self, task_id: str) -> None:
+        """删除任务及其事件/提问记录；调用者必须先完成工作区的安全清理。"""
+        with self._conn:
+            self._conn.execute("DELETE FROM events WHERE task_id = ?", (task_id,))
+            self._conn.execute("DELETE FROM questions WHERE task_id = ?", (task_id,))
+            self._conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+
     @staticmethod
     def _task_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
         if row is None:
             return None
         task = dict(row)
-        for key in ("checkpoint", "quality"):
+        for key in ("form_json", "checkpoint", "quality"):
             if task.get(key) is not None:
-                task[key] = json.loads(task[key])
+                task[key.replace("_json", "_data")] = json.loads(task.pop(key))
         return task
 
     # ---- 中途提问（can_use_tool 挂起 → 答题注入恢复） ----

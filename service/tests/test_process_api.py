@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from app.driver import SessionDriver
 from app.events import EventKind, GenEvent
-from app.main import create_app
+from app.main import create_app, ensure_draft_files_ready
 from app.store import EventStore
 from tests.token_factory import make_token
 
@@ -191,6 +191,12 @@ def test_lock_rejects_non_ready_draft(
         ).status_code
         == 409
     )
+
+
+def test_empty_draft_files_are_not_considered_ready(tmp_path: Path):
+    """模型即使正常结束，未写出两份草案也不能流转为草案就绪。"""
+    with pytest.raises(ValueError, match="MISSION.md.*COURSE-GENERATION-SPEC.md"):
+        ensure_draft_files_ready(tmp_path)
 
 
 def test_stream_requires_token(client: TestClient):

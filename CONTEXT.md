@@ -34,6 +34,18 @@ _Avoid_: 后台、管理端、前端（歧义——门户区也是前端）
 **workbench**:
 控制台 SPA 的代码所在（仓库根 `workbench/`）：Vue 3 + Vite + TypeScript + naive-ui（无 Pinia）。dev 走 vite 代理，生产由 FastAPI 直出 `dist/`（提交进 git，CVM 不装 node）。
 
+**任务尝试（Task Attempt）**:
+一次从开课表单到课程发布的独立执行记录，拥有独立的过程日志与工作区。草案失败后的重新生成会创建新的任务尝试，并关联来源任务；不会覆盖原失败证据。
+_Avoid_: 覆盖重跑、同一任务重置
+
+**续跑（Resume Generation）**:
+已锁定任务在正文生成失败后，从已保存的批次进度继续生产的动作；它不是新的任务尝试，也不从头重复已通过的批次。
+_Avoid_: 重试（歧义）、重新生成全部课程
+
+**回收站（Task Trash）**:
+终态任务的可恢复暂存状态。任务在七天回收期内保留日志与工作区，并可恢复到删除前状态；到期后才清理其受管工作区与记录。
+_Avoid_: 立即删除、课程下架
+
 **SPA 伺服回退（SPA Fallback）**:
 FastAPI 末尾 mount 的 `SPAStaticFiles` 行为：文件命中直出，未命中回退 index.html 交给前端路由；未知 `/api`·`/preview`·`/health` 路径排除在回退之外保 JSON 404。
 

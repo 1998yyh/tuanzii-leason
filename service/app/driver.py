@@ -100,19 +100,22 @@ class SessionDriver:
         *,
         store: EventStore,
         vendor_skills: Path = VENDOR_SKILLS,
+        api_key: str | None = None,
         base_url: str | None = None,
         model: str | None = None,
         broker: QuestionBroker | None = None,
     ):
-        """base_url / model 显式注入（不从环境偷读——宿主进程可能带着别的
+        """api_key / base_url / model 显式注入（不从环境偷读——宿主进程可能带着别的
         中转配置，环境里的 ANTHROPIC_* 值分不清是用户设的还是泄漏的）。
 
         - 都不设：直连 Anthropic 用默认模型（spec 正路）
         - 设 base_url：切兼容端点（如 DeepSeek 官方 Anthropic 兼容层），须配 model
+        - api_key：页面运行时配置的快照，优先于遗留环境变量
         - broker：中途提问的挂起/恢复信号台（默认与 store 配套自建）
         """
         self._store = store
         self._vendor_skills = vendor_skills
+        self._api_key = api_key
         self._base_url = base_url
         self._model = model
         self._broker = broker or QuestionBroker(store)
@@ -120,8 +123,8 @@ class SessionDriver:
     # ---- 凭证 ----
 
     def _require_api_key(self) -> str:
-        """凭证缺失给清晰报错（API key 按量计费、不进仓库，环境变量注入）。"""
-        key = os.environ.get("ANTHROPIC_API_KEY")
+        """凭证缺失给清晰报错（优先页面快照，兼容旧环境变量注入）。"""
+        key = self._api_key or os.environ.get("ANTHROPIC_API_KEY")
         if not key:
             raise DriverError(
                 "ANTHROPIC_API_KEY 未配置：请通过环境变量注入（systemd "
@@ -249,12 +252,15 @@ class SessionDriver:
         max_budget_usd: float | None = None,
         resume_session_id: str | None = None,
         hooks: dict | None = None,
+        completion_status: str | None = "session_done",
     ) -> SessionSummary:
         """跑一次完整会话：发 prompt → 消息流分类落库 → ResultMessage 收尾。
 
-        失败语义：凭证缺失 / skill 未加载 / 超时 → DriverError（任务层记失败，
-        服务进程不崩）。ResultMessage 带 deferred_tool_use 时任务落 deferred
-        （进程可退，凭 session_id resume 续跑）。
+        失败语义：凭证缺失 / skill 未加载 / 超时 / ResultMessage 错误 →
+        DriverError（任务层记失败，服务进程不崩）。ResultMessage 带
+        deferred_tool_use 时任务落 deferred（进程可退，凭 session_id resume
+        续跑）。正常完成默认落 session_done；调用方也可传 None，待检查产物后
+        自己推进状态。
         """
         options = self.build_options(
             cwd=cwd,
@@ -283,16 +289,36 @@ class SessionDriver:
                             self._assert_skill_loaded(message)
                             self._capture_session_id(task_id, message)
                         elif isinstance(message, ResultMessage):
+                            if message.is_error:
+                                detail = (
+                                    message.result
+                                    or "; ".join(message.errors or [])
+                                    or "SDK 未提供具体错误信息"
+                                )
+                                status = (
+                                    f"（HTTP {message.api_error_status}）"
+                                    if message.api_error_status is not None
+                                    else ""
+                                )
+                                raise DriverError(f"SDK 返回错误结果{status}：{detail}")
                             # deferred_tool_use 非空 = PreToolUse hook 决策 defer：
                             # 会话停在这里，进程可退，凭 session_id resume 续跑
-                            status = (
-                                "deferred" if message.deferred_tool_use else "session_done"
-                            )
-                            self._store.update_task(
-                                task_id,
-                                status=status,
-                                session_id=message.session_id,
-                            )
+                            if message.deferred_tool_use:
+                                self._store.update_task(
+                                    task_id,
+                                    status="deferred",
+                                    session_id=message.session_id,
+                                )
+                            elif completion_status is not None:
+                                self._store.update_task(
+                                    task_id,
+                                    status=completion_status,
+                                    session_id=message.session_id,
+                                )
+                            else:
+                                self._store.update_task(
+                                    task_id, session_id=message.session_id
+                                )
                             return SessionSummary(
                                 session_id=message.session_id,
                                 cost_usd=message.total_cost_usd,
